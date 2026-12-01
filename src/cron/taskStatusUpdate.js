@@ -7,7 +7,14 @@ import FmsInstance from "../models/FmsInstance.js";
 // const SCHEDULE = "*/5 * * * *";
 const SCHEDULE = "*/10 * * * * *";
 function resolveDueDate(task) {
-  if (task.plannedDueDate) return new Date(task.plannedDueDate); // FMS Priority
+  const type = String(task?.taskType || "").trim();
+  const isDelegationOrRecurring =
+    type === "DelegationTask" || type === "RecurringTask";
+
+  // DelegationTask aur RecurringTask par plannedDueDate skip karein
+  if (!isDelegationOrRecurring && task.plannedDueDate) {
+    return new Date(task.plannedDueDate); // FMS Priority
+  }
   if (task.dueDate) return new Date(task.dueDate);
   if (task.endDate) return new Date(task.endDate);
   if (task.startDate && typeof task.taskEndDays === "number") {
