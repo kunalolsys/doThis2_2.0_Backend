@@ -20,6 +20,7 @@
     "cors": "^2.8.5",
     "crypto": "^1.0.1",
     "crypto-js": "^4.2.0",
+    "csv-parse": "^7.0.3",
     "csv-parser": "^3.2.0",
     "date-fns": "^4.1.0",
     "dotenv": "^17.2.3",
@@ -37,6 +38,7 @@
     "node-telegram-bot-api": "^0.67.0",
     "nodemailer": "^7.0.13",
     "path": "^0.12.7",
+    "sharp": "^0.35.6",
     "socket.io": "^4.8.1",
     "telegraf": "^4.16.3",
     "xlsx": "^0.18.5"

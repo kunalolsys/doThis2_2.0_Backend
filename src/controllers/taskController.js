@@ -674,7 +674,28 @@ const normalizeStatus = (status) => {
 
   return map[status.toLowerCase()] || status;
 };
+// Helper: Format Date to "02 Dec 2026, 02:41 PM" (IST)
+const formatExportDateTime = (dateVal) => {
+  if (!dateVal) return "-";
+  const date = new Date(dateVal);
+  if (isNaN(date.getTime())) return "-";
 
+  const datePart = date.toLocaleDateString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    timeZone: "Asia/Kolkata",
+  });
+
+  const timePart = date.toLocaleTimeString("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+    timeZone: "Asia/Kolkata",
+  });
+
+  return `${datePart}, ${timePart}`; // e.g. "02 Dec 2026, 02:41 PM"
+};
 export const exportTasks = handleAsync(async (req, res, next) => {
   const { format = "csv", tabType, assignedTo, status, search } = req.body;
   let filter = { isVisible: { $ne: false }, isDeleted: { $ne: true } };
@@ -757,23 +778,37 @@ export const exportTasks = handleAsync(async (req, res, next) => {
     { label: "Assigned By Email", value: "assignedBy.email" },
     { label: "Department", value: "departmentOfAssignToUser.name" },
     { label: "Start Date", value: "startDate" },
-    { label: "Due Date", value: "dueDate" },
+    {
+      label: tabType === "recurrence" ? "End Date" : "Due Date",
+      value: tabType === "recurrence" ? "endDate" : "dueDate",
+    },
     { label: "Task Type", value: "taskType" },
     { label: "Frequency", value: "frequency" },
   ];
 
+  const dateFields = new Set(["startDate", "dueDate", "endDate"]);
+
   const processedTasks = tasks.map((task) => {
     let flatTask = {};
     fields.forEach((field) => {
+      let val;
+
       // Manual nesting resolver
       if (field.value.includes(".")) {
         const keys = field.value.split(".");
-        flatTask[field.label] = keys.reduce(
-          (obj, key) => (obj && obj[key] !== "undefined" ? obj[key] : ""),
+        val = keys.reduce(
+          (obj, key) => (obj && obj[key] !== undefined ? obj[key] : ""),
           task,
         );
       } else {
-        flatTask[field.label] = task[field.value];
+        val = task[field.value];
+      }
+
+      // Format date & time cleanly
+      if (dateFields.has(field.value)) {
+        flatTask[field.label] = formatExportDateTime(val);
+      } else {
+        flatTask[field.label] = val ?? "-";
       }
     });
     return flatTask;

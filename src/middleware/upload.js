@@ -48,7 +48,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({ storage });
 
-// ✅ NEW: Open Form Upload Middleware (Strict 1MB limit per file)
+// ✅ Open Form Upload Middleware (1MB limit per file)
 export const openFormUpload = multer({
   storage,
   limits: {
@@ -56,12 +56,16 @@ export const openFormUpload = multer({
   },
 }).any();
 
-// ✅ NEW: Compress uploaded image on server & return relative DB path
-// ✅ FIXED: Return relative path WITHOUT leading '/' so /tasks/download finds it properly
+// ✅ Compress images with Sharp; save PDFs and other files directly
 export const compressAndGetRelativePath = async (file) => {
   const fullPath = file.path;
   const ext = path.extname(file.filename).toLowerCase();
-  const imageExts = [".jpg", ".jpeg", ".png", ".webp", ".tiff", ".gif", ".bmp",".svg",".pdf"];
+  const relFolder = path
+    .relative(uploadsDir, file.destination)
+    .replace(/\\/g, "/");
+
+  // Only actual image formats (DO NOT put .pdf here or Sharp will crash)
+  const imageExts = [".jpg", ".jpeg", ".png", ".webp", ".tiff", ".gif", ".bmp", ".svg"];
 
   if (imageExts.includes(ext)) {
     const compressedFilename = `${path.basename(file.filename, ext)}_opt.webp`;
@@ -72,20 +76,16 @@ export const compressAndGetRelativePath = async (file) => {
       .webp({ quality: 75 })
       .toFile(compressedFullPath);
 
-    // Delete original uncompressed file
+    // Delete original uncompressed image
     if (fs.existsSync(fullPath)) {
       fs.unlinkSync(fullPath);
     }
 
-    const relFolder = path
-      .relative(uploadsDir, file.destination)
-      .replace(/\\/g, "/");
-    return `uploads/${relFolder}/${compressedFilename}`;
+    return `${relFolder}/${compressedFilename}`;
   }
 
-  // Non-image files (PDF, Docs, etc.)
-  const relPath = path.relative(process.cwd(), fullPath).replace(/\\/g, "/");
-  return relPath;
+  // PDF and other non-image files (already <= 1MB)
+  return `${relFolder}/${file.filename}`;
 };
 
 export default upload;

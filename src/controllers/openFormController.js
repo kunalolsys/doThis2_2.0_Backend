@@ -1,3 +1,6 @@
+import fs from "fs";
+import { parse } from "csv-parse/sync";
+import { compressAndGetRelativePath } from "../middleware/upload.js";
 import OpenForm from "../models/OpenForm.js";
 import { handleAsync } from "../utils/handleAsync.js";
 import FormSubmission from "../models/FormSubmission.js";
@@ -21,7 +24,7 @@ import {
   nextWorkingShiftDate,
   snapToShiftTime,
 } from "../utils/dateCalculator.js";
-import mongoose from 'mongoose'
+import mongoose from "mongoose";
 
 const generateSlug = (text) => {
   return text
@@ -326,46 +329,14 @@ export const verifyOpenFormUser = handleAsync(async (req, res) => {
   });
 });
 
-export const submitOpenForm = handleAsync(async (req, res, next) => {
-  const { slug } = req.params;
-  const { employeeCode, submissionData } = req.body;
-  const employee = await User.findOne({ employeeCode });
-
-  if (!employee) {
-    return next(new AppError("Invalid employee code", 400));
-  }
-
-  const userId = employee._id;
-
-  // =====================================================
-  // 1. GET FORM
-  // =====================================================
-  const form = await OpenForm.findOne({
-    slug,
-    isActive: true,
-  }).populate("linkedTemplate");
-
-  if (!form) return next(new AppError("Form not found", 404));
-  if (!form.isActive) return next(new AppError("Form is inactive", 400));
-  if (!form.linkedTemplate)
-    return next(new AppError("No template linked with form", 400));
-
-  // =====================================================
-  // 2. VALIDATE SUBMISSION DATA
-  // =====================================================
-  const enrichedSubmissionData = {};
-  for (const field of form.fields) {
-    enrichedSubmissionData[field.fieldId] = {
-      value: submissionData[field.fieldId],
-      isTableColumn: field.isTableColumn || false,
-      label: field.label,
-      fieldType: field.fieldType,
-    };
-  }
-
-  // =====================================================
-  // 3. SAVE FORM SUBMISSION & COUNTER
-  // =====================================================
+// Helper: Single FMS Instance + Tasks create karne ke liye (Reusable)
+const triggerSingleFmsExecution = async ({
+  form,
+  template,
+  userId,
+  enrichedSubmissionData,
+  templateTasks,
+}) => {
   const submission = await FormSubmission.create({
     formId: form._id,
     submittedBy: userId,
@@ -373,18 +344,15 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
     status: "Submitted",
   });
 
-  const counter = await Counter.findOneAndUpdate(
+  await Counter.findOneAndUpdate(
     { _id: "fms_instance" },
     { $inc: { seq: 1 } },
     { upsert: true, new: true },
   );
 
   const formSubmissionDate = new Date();
-  const template = form.linkedTemplate;
-
   const instanceEnd =
     template.fmsDuration === "Fixed Period" ? template.endDate : null;
-
   const instanceStatus = calculateInstanceStatus(formSubmissionDate);
 
   const instance = await FmsInstance.create({
@@ -403,20 +371,6 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
     runtimeContext: enrichedSubmissionData,
   });
 
-  // =====================================================
-  // 4. FETCH TEMPLATE TASKS
-  // =====================================================
-  const templateTasks = await FmsTask.find({
-    fmsTemplateId: template._id,
-  }).sort("taskId");
-
-  if (!templateTasks.length) {
-    return next(new AppError("No tasks found in linked template", 400));
-  }
-
-  // =====================================================
-  // 5. CREATE ALL INSTANCE TASKS AT ONCE
-  // =====================================================
   const instanceTasks = [];
 
   for (let i = 0; i < templateTasks.length; i++) {
@@ -435,7 +389,7 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
     const rawFreq = (tmplTask.frequency || "").trim();
     const freq = rawFreq.toLowerCase();
 
-    // 🟢 CASE A: RECURRING TASKS
+    // CASE A: RECURRING TASKS
     if (RECURRING_FREQUENCIES.includes(rawFreq) || freq === "anytime") {
       let shiftStart = await nextWorkingShiftDate(
         formSubmissionDate,
@@ -466,7 +420,7 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
         dueDate: snapToShiftTime(shiftStart, doer.assignShift, false),
       };
     }
-    // 🟢 CASE B: FORM EVENT & START FREQUENCIES (MATCHING PLANNED-TO-PLANNED LOGIC)
+    // CASE B: FORM EVENT & START FREQUENCIES
     else if (
       tmplTask.linkedWithForm ||
       freq.includes("form event") ||
@@ -475,7 +429,6 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
     ) {
       let taskStartDate = new Date(formSubmissionDate);
 
-      // Same Working Day / Holiday / Shift-End validation as Planned-To-Planned
       const isWorking = await isWorkingDay(
         taskStartDate,
         doer.assignShift,
@@ -521,7 +474,7 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
         dueDate,
       };
     }
-    // 🟢 CASE C: DEPENDENT TASKS (PLANNED-TO-PLANNED) - UNTOUCHED
+    // CASE C: DEPENDENT TASKS (PLANNED-TO-PLANNED)
     else if (tmplTask.isDependent && tmplTask.dependentOn) {
       if (tmplTask.startTimeSetting === "planned-to-planned") {
         const parentTask = instanceTasks.find(
@@ -584,7 +537,7 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
         dates = { startDate: null, dueDate: null };
       }
     }
-    // 🟢 CASE D: FALLBACK DATES - UNTOUCHED
+    // CASE D: FALLBACK DATES
     else {
       const previousTasks = instanceTasks.map((task) => ({
         taskId: task.originalTaskId,
@@ -665,6 +618,230 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
   submission.triggeredInstance = instance._id;
   submission.status = "Triggered";
   await submission.save();
+
+  return { submission, instance, instanceTasks };
+};
+
+export const submitOpenForm = handleAsync(async (req, res, next) => {
+  const { slug } = req.params;
+  const employeeCode = req.body.employeeCode;
+
+  // Support both JSON body and multipart FormData stringified JSON
+  let rawSubmissionData = req.body.submissionData || req.body;
+  if (typeof rawSubmissionData === "string") {
+    try {
+      rawSubmissionData = JSON.parse(rawSubmissionData);
+    } catch {
+      rawSubmissionData = {};
+    }
+  }
+
+  const employee = await User.findOne({ employeeCode });
+  if (!employee) {
+    return next(new AppError("Invalid employee code", 400));
+  }
+  const userId = employee._id;
+
+  // 1. GET FORM
+  const form = await OpenForm.findOne({
+    slug,
+    isActive: true,
+  }).populate("linkedTemplate");
+
+  if (!form) return next(new AppError("Form not found", 404));
+  if (!form.isActive) return next(new AppError("Form is inactive", 400));
+  if (!form.linkedTemplate)
+    return next(new AppError("No template linked with form", 400));
+
+  const template = form.linkedTemplate;
+  const templateTasks = await FmsTask.find({
+    fmsTemplateId: template._id,
+  }).sort("taskId");
+
+  if (!templateTasks.length) {
+    return next(new AppError("No tasks found in linked template", 400));
+  }
+
+  // Map uploaded files by fieldname
+  const filesMap = {};
+  if (Array.isArray(req.files)) {
+    for (const file of req.files) {
+      filesMap[file.fieldname] = file;
+    }
+  }
+
+  // 2. PROCESS BASE FIELDS (Non-CSV) & COMPRESS ATTACHMENTS
+  const baseSubmissionData = {};
+  let csvFieldConfig = null;
+  let csvRows = [];
+
+  for (const field of form.fields) {
+    if (field.fieldType === "csv") {
+      csvFieldConfig = field;
+      const csvFile = filesMap[field.fieldId];
+
+      // Parse selectedHeaders sent from UI
+      let selectedHeaders = rawSubmissionData[`${field.fieldId}_headers`] || [];
+      if (typeof selectedHeaders === "string") {
+        try {
+          selectedHeaders = JSON.parse(selectedHeaders);
+        } catch {
+          selectedHeaders = [];
+        }
+      }
+
+      if (csvFile) {
+        const fileContent = fs.readFileSync(csvFile.path, "utf-8");
+        const parsedRecords = parse(fileContent, {
+          columns: true,
+          skip_empty_lines: true,
+          trim: true,
+        });
+
+        // Delete raw CSV file after parsing into memory
+        if (fs.existsSync(csvFile.path)) {
+          fs.unlinkSync(csvFile.path);
+        }
+
+        if (field.isRequired && parsedRecords.length === 0) {
+          return next(
+            new AppError(
+              `CSV file for "${field.label}" has no data rows.`,
+              400,
+            ),
+          );
+        }
+
+        if (field.isRequired && selectedHeaders.length === 0) {
+          return next(
+            new AppError(
+              `Please select at least one column for "${field.label}".`,
+              400,
+            ),
+          );
+        }
+
+        // Filter only selected headers per row
+        const activeHeaders =
+          selectedHeaders.length > 0
+            ? selectedHeaders
+            : Object.keys(parsedRecords[0] || {});
+
+        csvRows = parsedRecords.map((row) => {
+          const filteredRow = {};
+          for (const h of activeHeaders) {
+            filteredRow[h] = row[h] ?? "";
+          }
+          return filteredRow;
+        });
+      } else if (field.isRequired) {
+        return next(
+          new AppError(`CSV file is required for "${field.label}".`, 400),
+        );
+      }
+      continue;
+    }
+
+    // Attachment field (compress and store path only)
+    if (field.fieldType === "file") {
+      const uploadedFile = filesMap[field.fieldId];
+      if (uploadedFile) {
+        const savedPath = await compressAndGetRelativePath(uploadedFile);
+        baseSubmissionData[field.fieldId] = {
+          value: savedPath,
+          isTableColumn: field.isTableColumn || false,
+          label: field.label,
+          fieldType: field.fieldType,
+        };
+      } else if (field.isRequired) {
+        return next(
+          new AppError(`Attachment is required for "${field.label}".`, 400),
+        );
+      } else {
+        baseSubmissionData[field.fieldId] = {
+          value: rawSubmissionData[field.fieldId] || null,
+          isTableColumn: field.isTableColumn || false,
+          label: field.label,
+          fieldType: field.fieldType,
+        };
+      }
+      continue;
+    }
+
+    // Standard fields (Name, Email, Phone, etc.)
+    baseSubmissionData[field.fieldId] = {
+      value: rawSubmissionData[field.fieldId],
+      isTableColumn: field.isTableColumn || false,
+      label: field.label,
+      fieldType: field.fieldType,
+    };
+  }
+
+  // 3. EXECUTION: BULK ROW-WISE TRIGGER vs SINGLE TRIGGER
+  if (csvFieldConfig && csvRows.length > 0) {
+    const triggeredResults = [];
+
+    for (let rIdx = 0; rIdx < csvRows.length; rIdx++) {
+      const rowObj = csvRows[rIdx];
+
+      // Merge base fields (Name, Email, Phone) + current CSV row columns
+      const rowEnrichedData = { ...baseSubmissionData };
+
+      // Store each selected CSV column as an enriched entry so it displays cleanly in tables/FMS
+      for (const [colKey, colVal] of Object.entries(rowObj)) {
+        const safeKey = `${csvFieldConfig.fieldId}_${colKey.replace(/\s+/g, "_")}`;
+        rowEnrichedData[safeKey] = {
+          value: colVal,
+          isTableColumn: csvFieldConfig.isTableColumn || true,
+          label: colKey,
+          fieldType: "text",
+        };
+      }
+
+      // Also keep grouped CSV row reference
+      rowEnrichedData[csvFieldConfig.fieldId] = {
+        value: rowObj,
+        isTableColumn: csvFieldConfig.isTableColumn || false,
+        label: csvFieldConfig.label,
+        fieldType: "csv",
+      };
+
+      const result = await triggerSingleFmsExecution({
+        form,
+        template,
+        userId,
+        enrichedSubmissionData: rowEnrichedData,
+        templateTasks,
+      });
+
+      triggeredResults.push(result);
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: `CSV processed: ${triggeredResults.length} FMS workflows triggered successfully.`,
+      data: {
+        formId: form._id,
+        templateId: template._id,
+        totalInstancesTriggered: triggeredResults.length,
+        submissions: triggeredResults.map((r) => ({
+          submissionId: r.submission._id,
+          instanceId: r.instance._id,
+          totalTasks: r.instanceTasks.length,
+        })),
+      },
+    });
+  }
+
+  // Standard Single Submission Execution (Unchanged behavior)
+  const { submission, instance, instanceTasks } =
+    await triggerSingleFmsExecution({
+      form,
+      template,
+      userId,
+      enrichedSubmissionData: baseSubmissionData,
+      templateTasks,
+    });
 
   return res.status(201).json({
     success: true,

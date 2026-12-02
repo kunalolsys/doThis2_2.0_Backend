@@ -23,7 +23,8 @@ const OpenFormFieldSchema = new mongoose.Schema(
         "select",
         "checkbox",
         "radio",
-        "file",
+        "file", // Attachment (Max 1MB, Compressed)
+        "csv", // Bulk CSV Trigger Field
         "url",
         "phone",
       ],
@@ -32,10 +33,8 @@ const OpenFormFieldSchema = new mongoose.Schema(
 
     placeholder: String,
 
-    // Static custom options (e.g., ["High", "Medium", "Low"])
     options: [String],
 
-    // 🔥 NEW: Dynamic Master Logic Fields
     optionType: {
       type: String,
       enum: ["STATIC", "MASTER"],
