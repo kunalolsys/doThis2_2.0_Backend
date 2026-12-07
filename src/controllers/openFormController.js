@@ -25,7 +25,7 @@ import {
   snapToShiftTime,
 } from "../utils/dateCalculator.js";
 import mongoose from "mongoose";
-
+import XLSX from "xlsx"; // <--- YEH KAREIN
 const generateSlug = (text) => {
   return text
     ?.toLowerCase()
@@ -691,14 +691,43 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
       }
 
       if (csvFile) {
-        const fileContent = fs.readFileSync(csvFile.path, "utf-8");
-        const parsedRecords = parse(fileContent, {
-          columns: true,
-          skip_empty_lines: true,
-          trim: true,
-        });
+        const isExcel = /\.(xlsx|xls)$/i.test(csvFile.originalname || csvFile.path);
+        let parsedRecords = [];
+        let dropdownValidation = { stores: [], brands: [] };
 
-        // Delete raw CSV file after parsing into memory
+        if (isExcel) {
+          // 1. Excel (.xlsx / .xls) Read Karein
+          const workbook = XLSX.readFile(csvFile.path);
+
+          // Pehli sheet (Main Entries) se data nikalna
+          const mainSheetName = workbook.SheetNames[0];
+          parsedRecords = XLSX.utils.sheet_to_json(
+            workbook.Sheets[mainSheetName],
+            { defval: "" }
+          );
+
+          // 2. 'Data' sheet se Dropdown ki master list nikalna (Stores & Brands)
+          const dataSheet = workbook.Sheets["Data"];
+          if (dataSheet) {
+            const rawData = XLSX.utils.sheet_to_json(dataSheet, { header: 1 });
+            dropdownValidation.stores = [
+              ...new Set(rawData.map((r) => String(r[0] || "").trim()).filter(Boolean)),
+            ];
+            dropdownValidation.brands = [
+              ...new Set(rawData.map((r) => String(r[1] || "").trim()).filter(Boolean)),
+            ];
+          }
+        } else {
+          // Standard CSV Read Karein (Existing Logic)
+          const fileContent = fs.readFileSync(csvFile.path, "utf-8");
+          parsedRecords = parse(fileContent, {
+            columns: true,
+            skip_empty_lines: true,
+            trim: true,
+          });
+        }
+
+        // Delete raw uploaded file after parsing into memory
         if (fs.existsSync(csvFile.path)) {
           fs.unlinkSync(csvFile.path);
         }
@@ -706,11 +735,29 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
         if (field.isRequired && parsedRecords.length === 0) {
           return next(
             new AppError(
-              `CSV file for "${field.label}" has no data rows.`,
+              `File for "${field.label}" has no data rows.`,
               400,
             ),
           );
         }
+
+        // Optional: Agar 'Data' sheet maujood hai toh verify karein ki values valid dropdown list se hi hain
+        // if (dropdownValidation.stores.length > 0 || dropdownValidation.brands.length > 0) {
+        //   for (let i = 0; i < parsedRecords.length; i++) {
+        //     const r = parsedRecords[i];
+        //     const rowNum = i + 2;
+
+        //     if (r["From Store"] && !dropdownValidation.stores.includes(String(r["From Store"]).trim())) {
+        //       return next(new AppError(`Row ${rowNum}: Invalid From Store "${r["From Store"]}"`, 400));
+        //     }
+        //     if (r["To Store"] && !dropdownValidation.stores.includes(String(r["To Store"]).trim())) {
+        //       return next(new AppError(`Row ${rowNum}: Invalid To Store "${r["To Store"]}"`, 400));
+        //     }
+        //     if (r["Brand"] && !dropdownValidation.brands.includes(String(r["Brand"]).trim())) {
+        //       return next(new AppError(`Row ${rowNum}: Invalid Brand "${r["Brand"]}"`, 400));
+        //     }
+        //   }
+        // }
 
         if (field.isRequired && selectedHeaders.length === 0) {
           return next(
@@ -730,13 +777,13 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
         csvRows = parsedRecords.map((row) => {
           const filteredRow = {};
           for (const h of activeHeaders) {
-            filteredRow[h] = row[h] ?? "";
+            filteredRow[h] = row[h] !== undefined && row[h] !== null ? String(row[h]).trim() : "";
           }
           return filteredRow;
         });
       } else if (field.isRequired) {
         return next(
-          new AppError(`CSV file is required for "${field.label}".`, 400),
+          new AppError(`File is required for "${field.label}".`, 400),
         );
       }
       continue;
