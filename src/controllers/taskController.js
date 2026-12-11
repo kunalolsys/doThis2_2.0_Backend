@@ -2398,9 +2398,8 @@ export const filterFMSTasks = handleAsync(async (req, res) => {
       if (!key || value === undefined || value === null || value === "")
         continue;
 
-      const escapedVal = String(value)
-        .trim()
-        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const rawStr = String(value).trim();
+      const escapedVal = rawStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
       const fmsKey =
         key === "TaskId"
@@ -2414,23 +2413,21 @@ export const filterFMSTasks = handleAsync(async (req, res) => {
                 : key;
 
       if (fmsKey === "assignedBy" || fmsKey === "assignedTo") {
-        if (mongoose.Types.ObjectId.isValid(value)) {
-          andConditions.push({ [fmsKey]: value });
+        if (mongoose.Types.ObjectId.isValid(rawStr)) {
+          andConditions.push({ [fmsKey]: new mongoose.Types.ObjectId(rawStr) });
         } else {
           const matchedUsers = await User.find({
             name: { $regex: escapedVal, $options: "i" },
           })
             .select("_id")
             .lean();
+
           andConditions.push({
             [fmsKey]: { $in: matchedUsers.map((u) => u._id) },
           });
         }
-      } else if (
-        fmsKey === "plannedStartDate" ||
-        fmsKey === "plannedDueDate"
-      ) {
-        const parsed = parseISO(String(value));
+      } else if (fmsKey === "plannedStartDate" || fmsKey === "plannedDueDate") {
+        const parsed = parseISO(rawStr);
         if (!Number.isNaN(parsed.getTime())) {
           if (operator === "before") {
             andConditions.push({ [fmsKey]: { $lt: startOfDay(parsed) } });
@@ -2443,26 +2440,59 @@ export const filterFMSTasks = handleAsync(async (req, res) => {
           }
         }
       } else if (fmsKey === "type") {
-        if (value === "Delegation" || value === "Recurring") {
+        if (rawStr === "Delegation" || rawStr === "Recurring") {
           andConditions.push({ _id: null });
         }
       } else {
+        const numVal = Number(rawStr);
+        const isNumeric = rawStr !== "" && !Number.isNaN(numVal);
+        const lowerVal = rawStr.toLowerCase();
+        const isBoolean = lowerVal === "true" || lowerVal === "false";
+        const boolVal = lowerVal === "true";
+
         if (operator === "equals") {
-          andConditions.push({
-            [fmsKey]: { $regex: new RegExp(`^${escapedVal}$`, "i") },
-          });
+          const exactOrConditions = [
+            { [fmsKey]: { $regex: new RegExp(`^${escapedVal}$`, "i") } },
+          ];
+          if (isNumeric) {
+            exactOrConditions.push({ [fmsKey]: numVal });
+          }
+          if (isBoolean) {
+            exactOrConditions.push({ [fmsKey]: boolVal });
+          }
+
+          andConditions.push(
+            exactOrConditions.length > 1
+              ? { $or: exactOrConditions }
+              : exactOrConditions[0],
+          );
         } else if (operator === "notEquals") {
           andConditions.push({
             [fmsKey]: { $not: new RegExp(`^${escapedVal}$`, "i") },
           });
+          if (isNumeric) {
+            andConditions.push({ [fmsKey]: { $ne: numVal } });
+          }
+          if (isBoolean) {
+            andConditions.push({ [fmsKey]: { $ne: boolVal } });
+          }
         } else if (operator === "startsWith") {
           andConditions.push({
             [fmsKey]: { $regex: new RegExp(`^${escapedVal}`, "i") },
           });
         } else {
-          andConditions.push({
-            [fmsKey]: { $regex: escapedVal, $options: "i" },
-          });
+          const containsOrConditions = [
+            { [fmsKey]: { $regex: escapedVal, $options: "i" } },
+          ];
+          if (isNumeric) {
+            containsOrConditions.push({ [fmsKey]: numVal });
+          }
+
+          andConditions.push(
+            containsOrConditions.length > 1
+              ? { $or: containsOrConditions }
+              : containsOrConditions[0],
+          );
         }
       }
     }
@@ -2474,10 +2504,7 @@ export const filterFMSTasks = handleAsync(async (req, res) => {
     if (startDate) dateFilter.$gte = startOfDay(parseISO(startDate));
     if (endDate) dateFilter.$lte = endOfDay(parseISO(endDate));
     andConditions.push({
-      $or: [
-        { plannedStartDate: dateFilter },
-        { plannedDueDate: dateFilter },
-      ],
+      $or: [{ plannedStartDate: dateFilter }, { plannedDueDate: dateFilter }],
     });
   }
 
@@ -3315,10 +3342,7 @@ export const exportMYFMSTasks = handleAsync(async (req, res) => {
     if (startDate) dateFilter.$gte = startOfDay(parseISO(startDate));
     if (endDate) dateFilter.$lte = endOfDay(parseISO(endDate));
     andConditions.push({
-      $or: [
-        { plannedStartDate: dateFilter },
-        { plannedDueDate: dateFilter },
-      ],
+      $or: [{ plannedStartDate: dateFilter }, { plannedDueDate: dateFilter }],
     });
   }
 
