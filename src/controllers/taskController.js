@@ -1062,7 +1062,566 @@ export const getAllTasksWithStats = async (req, res) => {
     });
   }
 };
+export const exportRoleBasedTasks = handleAsync(async (req, res) => {
+  const {
+    userId,
+    role: rawRole,
+    departmentId,
+    search,
+    filters = {},
+    assignedBy,
+    selectedDoer,
+    selectedManager,
+    selectedSrManager,
+    selectedTemplate,
+    taskTypeFilter = "all",
+  } = req.body;
 
+  const role = rawRole ? rawRole.toLowerCase().replace(/\s+/g, "") : "";
+  const { stat, taskCategory, status, taskType } = filters || {};
+
+  const now = new Date();
+  const todayStart = startOfDay(now);
+  const todayEnd = endOfDay(now);
+
+  const moduleSettings = await ModuleSetting.find({
+    moduleKey: { $in: ["FMS_ENGINE", "DO_THIS2"] },
+  }).lean();
+
+  const isModuleEnabled = (key) => {
+    const mod = moduleSettings.find((m) => m.moduleKey === key);
+    return mod ? mod.isEnabled : true;
+  };
+
+  const shouldFetchDoThis =
+    isModuleEnabled("DO_THIS2") &&
+    (taskTypeFilter === "all" || taskTypeFilter === "dothis");
+
+  const shouldFetchFms =
+    isModuleEnabled("FMS_ENGINE") &&
+    (taskTypeFilter === "all" || taskTypeFilter === "fms");
+
+  const query = { isDeleted: { $ne: true } };
+  const andConditions = [];
+
+  /* ---------------------- DO THIS FILTERS ---------------------- */
+  if (shouldFetchDoThis) {
+    if (
+      role === "admin" ||
+      role === "owner" ||
+      role === "pc" ||
+      role === "delegator"
+    ) {
+      if (selectedDoer && selectedDoer !== "all") {
+        andConditions.push({ assignedTo: selectedDoer });
+      }
+      if (selectedManager && selectedManager !== "all") {
+        andConditions.push({
+          $or: [
+            { assignedBy: selectedManager },
+            { assignedTo: selectedManager },
+          ],
+        });
+      }
+      if (selectedSrManager && selectedSrManager !== "all") {
+        andConditions.push({
+          $or: [
+            { assignedBy: selectedSrManager },
+            { assignedTo: selectedSrManager },
+          ],
+        });
+      }
+    } else if (role === "sr.manager" || role === "srmanager") {
+      const managers = await User.find({ reportingManager: userId })
+        .select("_id")
+        .lean();
+      const managerIds = managers.map((m) => m._id);
+
+      const members = await User.find({ reportingManager: { $in: managerIds } })
+        .select("_id")
+        .lean();
+      const memberIds = members.map((m) => m._id);
+
+      const allIds = [userId, ...managerIds, ...memberIds];
+      andConditions.push({
+        $or: [{ assignedBy: { $in: allIds } }, { assignedTo: { $in: allIds } }],
+      });
+
+      if (selectedManager && selectedManager !== "all") {
+        andConditions.push({
+          $or: [
+            { assignedBy: selectedManager },
+            { assignedTo: selectedManager },
+          ],
+        });
+      }
+      if (selectedDoer && selectedDoer !== "all") {
+        andConditions.push({ assignedTo: selectedDoer });
+      }
+    } else if (role === "manager") {
+      const memberUsers = await User.find({ reportingManager: userId })
+        .populate("role", "name displayName")
+        .select("_id role")
+        .lean();
+
+      const memberIds = memberUsers
+        .filter((u) => u.role?.name === "Member" || u.role?.name === "Employee")
+        .map((u) => u._id);
+
+      const allIds = [userId, ...memberIds];
+      andConditions.push({
+        $or: [{ assignedBy: { $in: allIds } }, { assignedTo: { $in: allIds } }],
+      });
+
+      if (selectedDoer && selectedDoer !== "all") {
+        andConditions.push({ assignedTo: selectedDoer });
+      }
+    } else {
+      if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+        andConditions.push({ assignedTo: userId });
+      }
+    }
+
+    if (search && search.trim()) {
+      const escapedSearch = search
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      andConditions.push({
+        $or: [
+          { title: { $regex: escapedSearch, $options: "i" } },
+          { TaskId: { $regex: escapedSearch, $options: "i" } },
+          { description: { $regex: escapedSearch, $options: "i" } },
+        ],
+      });
+    }
+
+    if (stat === "overdue") {
+      andConditions.push({
+        $or: [
+          { status: "Overdue" },
+          {
+            dueDate: { $lt: now },
+            status: { $nin: ["Completed", "Stopped", "Not Done"] },
+          },
+          {
+            endDate: { $lt: now },
+            status: { $nin: ["Completed", "Stopped", "Not Done"] },
+          },
+        ],
+      });
+    }
+
+    if (stat === "dueToday") {
+      andConditions.push({ dueDate: { $gte: todayStart, $lte: todayEnd } });
+    }
+
+    if (stat === "completed") {
+      andConditions.push({ status: "Completed" });
+    }
+
+    if (!stat) {
+      if (taskCategory === "today_backlog") {
+        andConditions.push({
+          status: { $in: ["Pending", "Delayed", "Overdue"] },
+          taskType: "DelegationTask",
+          dueDate: { $gte: todayStart, $lte: todayEnd },
+        });
+      }
+      if (taskCategory === "upcoming") {
+        andConditions.push({
+          $or: [
+            { status: "Upcoming" },
+            {
+              dueDate: { $gt: todayEnd },
+              status: { $nin: ["Completed", "Stopped", "Not Done"] },
+            },
+          ],
+        });
+      }
+      if (taskCategory === "completed") query.status = "Completed";
+    }
+
+    if (status && status !== "all") {
+      if (status === "Reopened") {
+        andConditions.push({ isReopen: true });
+      } else {
+        andConditions.push({
+          status: { $regex: new RegExp(`^${status.trim()}$`, "i") },
+        });
+      }
+    }
+
+    if (taskType === "RecurringTask") {
+      andConditions.push({ taskType: "__NO_TASKS__" });
+    } else if (taskType) {
+      andConditions.push({ taskType });
+    } else {
+      andConditions.push({ taskType: { $ne: "RecurringTask" } });
+    }
+
+    if (assignedBy && mongoose.Types.ObjectId.isValid(assignedBy)) {
+      andConditions.push({ assignedBy });
+    }
+
+    if (andConditions.length > 0) {
+      query.$and = andConditions;
+    }
+  }
+
+  /* ---------------------- FMS FILTERS ---------------------- */
+  const fmsQuery = {
+    isTerminated: { $ne: true },
+    status: { $nin: ["Terminated"] },
+  };
+  const fmsAndConditions = [];
+
+  if (shouldFetchFms) {
+    if (selectedTemplate && selectedTemplate !== "all") {
+      const matchingInstances = await FmsInstance.find({
+        fmsTemplateId: selectedTemplate,
+      })
+        .select("_id")
+        .lean();
+
+      const instanceIds = matchingInstances.map((i) => i._id);
+      fmsAndConditions.push({ fmsInstanceId: { $in: instanceIds } });
+    }
+    if (
+      role === "admin" ||
+      role === "owner" ||
+      role === "pc" ||
+      role === "delegator"
+    ) {
+      if (selectedDoer && selectedDoer !== "all") {
+        fmsAndConditions.push({ assignedTo: selectedDoer });
+      }
+      if (selectedManager && selectedManager !== "all") {
+        fmsAndConditions.push({
+          $or: [
+            { updatedBy: selectedManager },
+            { assignedTo: selectedManager },
+          ],
+        });
+      }
+      if (selectedSrManager && selectedSrManager !== "all") {
+        fmsAndConditions.push({
+          $or: [
+            { updatedBy: selectedSrManager },
+            { assignedTo: selectedSrManager },
+          ],
+        });
+      }
+    } else if (role === "sr.manager" || role === "srmanager") {
+      const managers = await User.find({ reportingManager: userId })
+        .select("_id")
+        .lean();
+      const managerIds = managers.map((m) => m._id);
+
+      const members = await User.find({ reportingManager: { $in: managerIds } })
+        .select("_id")
+        .lean();
+      const memberIds = members.map((m) => m._id);
+
+      const allIds = [userId, ...managerIds, ...memberIds];
+      fmsAndConditions.push({ assignedTo: { $in: allIds } });
+    } else if (role === "manager") {
+      const members = await User.find({ reportingManager: userId })
+        .select("_id")
+        .lean();
+      const memberIds = members.map((m) => m._id);
+
+      const allIds = [userId, ...memberIds];
+      fmsAndConditions.push({ assignedTo: { $in: allIds } });
+    } else {
+      fmsAndConditions.push({ assignedTo: userId });
+    }
+
+    if (search && search.trim()) {
+      const escapedSearch = search
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      fmsAndConditions.push({
+        $or: [
+          { description: { $regex: escapedSearch, $options: "i" } },
+          { taskId: { $regex: escapedSearch, $options: "i" } },
+        ],
+      });
+    }
+
+    if (status && status !== "all") {
+      fmsAndConditions.push({
+        status: { $regex: new RegExp(`^${status.trim()}$`, "i") },
+      });
+    }
+
+    if (stat === "overdue") {
+      fmsAndConditions.push({
+        $or: [
+          { status: "Overdue" },
+          {
+            plannedDueDate: { $lt: now },
+            status: { $nin: ["Completed", "Stopped", "Not Done"] },
+          },
+        ],
+      });
+    }
+
+    if (stat === "dueToday") {
+      fmsAndConditions.push({
+        plannedDueDate: { $gte: todayStart, $lte: todayEnd },
+      });
+    }
+
+    if (!stat) {
+      if (taskCategory === "today_backlog") {
+        fmsAndConditions.push({
+          status: { $in: ["Pending", "Delayed", "Overdue"] },
+          plannedDueDate: { $gte: todayStart, $lte: todayEnd },
+        });
+      }
+      if (taskCategory === "upcoming") {
+        fmsAndConditions.push({
+          $or: [
+            { status: "Upcoming" },
+            {
+              plannedDueDate: { $gt: todayEnd },
+              status: { $nin: ["Completed", "Stopped", "Not Done"] },
+            },
+          ],
+        });
+      }
+      if (taskCategory === "completed")
+        fmsAndConditions.push({ status: "Completed" });
+    }
+
+    if (fmsAndConditions.length > 0) {
+      fmsQuery.$and = fmsAndConditions;
+    }
+  }
+
+  const [tasksResult, fmsTasksResult] = await Promise.all([
+    shouldFetchDoThis
+      ? Task.find(query)
+          .populate("assignedTo", "name email department")
+          .populate("assignedBy", "name email")
+          .populate("departmentOfAssignToUser", "name")
+          .populate("dependencyConfig.taskDependent", "title")
+          .sort({ createdAt: -1 })
+          .lean()
+      : Promise.resolve([]),
+
+    shouldFetchFms
+      ? FmsInstanceTask.find(fmsQuery)
+          .populate("assignedTo", "name email department assignShift")
+          .populate("assignedBy", "name email")
+          .populate("updatedBy", "name email")
+          .populate("departmentOfAssignToUser", "name")
+          .sort({ createdAt: -1 })
+          .lean()
+      : Promise.resolve([]),
+  ]);
+
+  const mappedFmsTasks =
+    shouldFetchFms && Array.isArray(fmsTasksResult)
+      ? fmsTasksResult.map((task) => ({
+          ...task,
+          TaskId: task.taskId || "-",
+          title: task.description || "-",
+          description: task.description || "-",
+          startDate: task.plannedStartDate,
+          dueDate: task.plannedDueDate,
+          status: task.status || "-",
+          assignedTo: task.assignedTo,
+          assignedBy: task.assignedBy || task.updatedBy || null,
+          departmentOfAssignToUser: task.departmentOfAssignToUser,
+          taskType: "FmsInstanceTask",
+          createdAt: task.createdAt,
+        }))
+      : [];
+
+  const mappedTasks =
+    shouldFetchDoThis && Array.isArray(tasksResult)
+      ? tasksResult.map((task) => {
+          const t =
+            typeof normalizeTask === "function" ? normalizeTask(task) : task;
+          return {
+            ...t,
+            TaskId: t.TaskId || t.taskId || "-",
+            title: t.title || "-",
+            startDate: t.startDate,
+            dueDate: t.dueDate || t.endDate,
+            status: t.status || "-",
+            assignedTo: t.assignedTo,
+            assignedBy: t.assignedBy,
+            departmentOfAssignToUser: t.departmentOfAssignToUser,
+            taskType: t.taskType || "DoThis Task",
+            createdAt: t.createdAt,
+          };
+        })
+      : [];
+
+  const allTasks = [...mappedTasks, ...mappedFmsTasks].sort(
+    (a, b) => new Date(b.createdAt) - new Date(a.createdAt),
+  );
+
+  // 🟢 Collect all dynamic FMS submissionData & formData headers (excluding CSV parent object)
+  const dynamicFmsHeadersSet = new Set();
+  allTasks.forEach((item) => {
+    if (item.taskType === "FmsInstanceTask") {
+      if (item.submissionData && typeof item.submissionData === "object") {
+        Object.values(item.submissionData).forEach((field) => {
+          if (
+            field &&
+            field.isTableColumn === true &&
+            field.label &&
+            field.fieldType !== "csv" &&
+            !field.label.toLowerCase().includes("csv")
+          ) {
+            dynamicFmsHeadersSet.add(field.label);
+          }
+        });
+      }
+      if (item.formData && typeof item.formData === "object") {
+        Object.keys(item.formData).forEach((key) => {
+          if (key && !key.toLowerCase().includes("csv")) {
+            dynamicFmsHeadersSet.add(key);
+          }
+        });
+      }
+    }
+  });
+  const dynamicFmsHeaders = Array.from(dynamicFmsHeadersSet);
+
+  // Helper to extract and format clean cell value for a dynamic FMS header
+  const getDynamicFmsFieldValue = (item, headerLabel) => {
+    if (item.taskType !== "FmsInstanceTask") return "-";
+
+    let rawVal = undefined;
+    let fieldType = null;
+
+    if (item.submissionData && typeof item.submissionData === "object") {
+      const matchedField = Object.values(item.submissionData).find(
+        (f) =>
+          f &&
+          f.isTableColumn === true &&
+          f.fieldType !== "csv" &&
+          f.label === headerLabel,
+      );
+      if (matchedField) {
+        rawVal = matchedField.value;
+        fieldType = matchedField.fieldType;
+      }
+    }
+
+    if (
+      rawVal === undefined &&
+      item.formData &&
+      typeof item.formData === "object"
+    ) {
+      rawVal = item.formData[headerLabel];
+    }
+
+    if (rawVal === undefined || rawVal === null || rawVal === "") return "-";
+
+    if (fieldType === "date") {
+      const d = new Date(rawVal);
+      return Number.isNaN(d.getTime())
+        ? String(rawVal)
+        : d.toLocaleDateString("en-IN");
+    }
+
+    if (Array.isArray(rawVal)) {
+      return rawVal.length > 0
+        ? rawVal
+            .map((v) =>
+              typeof v === "object" ? v.url || v.name || JSON.stringify(v) : v,
+            )
+            .join(", ")
+        : "-";
+    }
+
+    if (typeof rawVal === "object") {
+      return JSON.stringify(rawVal).replace(/[\r\n]+/g, " ");
+    }
+
+    return String(rawVal).replace(/[\r\n]+/g, " ");
+  };
+
+  // Fallback empty schema headers agar koi record match na kare
+  const defaultHeader = [
+    "Task ID",
+    "Task Title",
+    "Description",
+    "Task Type",
+    "Status",
+    "Assigned To",
+    "Assigned By",
+    "Department",
+    "Start Date",
+    "Due Date",
+    "Completed At",
+  ];
+
+  let csvContent = "";
+
+  if (allTasks.length === 0) {
+    csvContent = defaultHeader.join(",") + "\r\n";
+  } else {
+    const rows = allTasks.map((item) => {
+      const dynamicCols = {};
+      dynamicFmsHeaders.forEach((headerLabel) => {
+        dynamicCols[headerLabel] = getDynamicFmsFieldValue(item, headerLabel);
+      });
+
+      return {
+        "Task ID": item.TaskId || "-",
+        "Task Title": (item.title || item.description || "-").replace(
+          /[\r\n]+/g,
+          " ",
+        ),
+        Description: (item.description || "-").replace(/[\r\n]+/g, " "),
+        "Task Type": item.taskType || "-",
+        Status: item.status || "-",
+        "Assigned To": item.assignedTo?.name
+          ? `${item.assignedTo.name}${item.assignedTo.email ? ` (${item.assignedTo.email})` : ""}`
+          : "-",
+        "Assigned By": item.assignedBy?.name
+          ? `${item.assignedBy.name}${item.assignedBy.email ? ` (${item.assignedBy.email})` : ""}`
+          : "-",
+        Department:
+          item.departmentOfAssignToUser?.name ||
+          item.assignedTo?.department?.name ||
+          "-",
+        "Start Date": item.startDate
+          ? new Date(item.startDate).toLocaleDateString("en-IN")
+          : "-",
+        "Due Date": item.dueDate
+          ? new Date(item.dueDate).toLocaleDateString("en-IN")
+          : "-",
+        ...dynamicCols,
+        "Completed At": item.completedAt
+          ? new Date(item.completedAt).toLocaleDateString("en-IN")
+          : "-",
+      };
+    });
+
+    const worksheet = XLSX.utils.json_to_sheet(rows);
+    csvContent = XLSX.utils.sheet_to_csv(worksheet);
+  }
+
+  const csvBuffer = Buffer.from(csvContent, "utf-8");
+
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader(
+    "Content-Disposition",
+    `attachment; filename=Tasks_Report_${Date.now()}.csv`,
+  );
+  res.setHeader("Content-Length", csvBuffer.length);
+
+  return res.end(csvBuffer);
+});
 //**for my task listing - FIXED taskType filtering */
 const getNextWorkingDate = async (date, workShift, userId = null) => {
   let adjustedDate = startOfDay(date);
@@ -1082,10 +1641,15 @@ const getNextWorkingDate = async (date, workShift, userId = null) => {
 export const filterTasks = handleAsync(async (req, res) => {
   const {
     userId,
+    role: rawRole,
+    isSuper = false,
     page = 1,
     limit = 10,
     search,
     filters = {},
+    columnFilters = [],
+    sortBy,
+    sortOrder = "desc",
     creatorOrAssignorId,
     departmentId,
     createdBy,
@@ -1093,65 +1657,146 @@ export const filterTasks = handleAsync(async (req, res) => {
     startDate,
     endDate,
   } = req.body;
+
   const isAllLimit = String(limit).toLowerCase() === "all";
   const numericPage = Number(page) || 1;
   const numericLimit = isAllLimit ? 0 : Number(limit) || 10;
   const skip = isAllLimit ? 0 : (numericPage - 1) * numericLimit;
-  // const skip = (page - 1) * limit;
+
+  const normalizedRole = rawRole ? rawRole.trim().toLowerCase() : "";
+  const isSuperAdmin =
+    Boolean(isSuper) ||
+    normalizedRole === "super" ||
+    normalizedRole === "super admin" ||
+    normalizedRole === "superadmin";
 
   const { stat, taskCategory, status, taskType } = filters;
 
   const query = { isVisible: { $ne: false }, isDeleted: { $ne: true } };
   const andConditions = [];
 
-  const now = new Date(); // 🟢 Exact current timestamp
+  const now = new Date();
   const todayStart = startOfDay(now);
   const todayEnd = endOfDay(now);
 
-  if (creatorOrAssignorId) {
+  // 🟢 SUPER ADMIN CHECK: Bypass userId / departmentId restrictions so all tasks are visible
+  if (!isSuperAdmin) {
+    if (creatorOrAssignorId) {
+      andConditions.push({
+        $or: [
+          { createdBy: creatorOrAssignorId },
+          { assignedBy: creatorOrAssignorId },
+        ],
+      });
+    } else {
+      if (departmentId && mongoose.Types.ObjectId.isValid(departmentId)) {
+        const usersInDept = await User.find({
+          department: departmentId,
+        }).select("_id");
+        const userIds = usersInDept.map((u) => u._id);
+
+        if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+          if (userIds.some((id) => id.equals(userId))) {
+            andConditions.push({ assignedTo: userId });
+          } else {
+            return res.status(200).json({
+              success: true,
+              data: [],
+              totalTasks: 0,
+            });
+          }
+        } else {
+          andConditions.push({ assignedTo: { $in: userIds } });
+        }
+      } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+        andConditions.push({ assignedTo: userId });
+      }
+
+      if (createdBy) {
+        andConditions.push({ createdBy });
+      }
+    }
+  }
+
+  // 🔍 GLOBAL SEARCH
+  if (search && search.trim()) {
+    const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     andConditions.push({
       $or: [
-        { createdBy: creatorOrAssignorId },
-        { assignedBy: creatorOrAssignorId },
+        { title: { $regex: escaped, $options: "i" } },
+        { TaskId: { $regex: escaped, $options: "i" } },
       ],
     });
-  } else {
-    if (departmentId && mongoose.Types.ObjectId.isValid(departmentId)) {
-      const usersInDept = await User.find({ department: departmentId }).select(
-        "_id",
-      );
-      const userIds = usersInDept.map((u) => u._id);
+  }
 
-      if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-        if (userIds.some((id) => id.equals(userId))) {
-          andConditions.push({ assignedTo: userId });
+  // 🎯 UNIVERSAL COLUMN FILTERS (Server-side filtering per table column)
+  if (Array.isArray(columnFilters) && columnFilters.length > 0) {
+    for (const cf of columnFilters) {
+      const { key, operator, value } = cf || {};
+      if (!key || value === undefined || value === null || value === "")
+        continue;
+
+      const escapedVal = String(value)
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      if (key === "assignedBy" || key === "assignedTo") {
+        if (mongoose.Types.ObjectId.isValid(value)) {
+          andConditions.push({ [key]: value });
         } else {
-          return res.status(200).json({
-            success: true,
-            data: [],
-            totalTasks: 0,
+          const matchedUsers = await User.find({
+            name: { $regex: escapedVal, $options: "i" },
+          })
+            .select("_id")
+            .lean();
+          andConditions.push({
+            [key]: { $in: matchedUsers.map((u) => u._id) },
+          });
+        }
+      } else if (key === "startDate" || key === "dueDate") {
+        const parsed = parseISO(String(value));
+        if (!Number.isNaN(parsed.getTime())) {
+          if (operator === "before") {
+            andConditions.push({ [key]: { $lt: startOfDay(parsed) } });
+          } else if (operator === "after") {
+            andConditions.push({ [key]: { $gt: endOfDay(parsed) } });
+          } else {
+            andConditions.push({
+              [key]: { $gte: startOfDay(parsed), $lte: endOfDay(parsed) },
+            });
+          }
+        }
+      } else if (key === "type") {
+        if (value === "Recurring") {
+          andConditions.push({ frequency: { $exists: true, $ne: null } });
+        } else if (value === "Delegation") {
+          andConditions.push({
+            $or: [{ frequency: { $exists: false } }, { frequency: null }],
           });
         }
       } else {
-        andConditions.push({ assignedTo: { $in: userIds } });
+        if (operator === "equals") {
+          andConditions.push({
+            [key]: { $regex: new RegExp(`^${escapedVal}$`, "i") },
+          });
+        } else if (operator === "notEquals") {
+          andConditions.push({
+            [key]: { $not: new RegExp(`^${escapedVal}$`, "i") },
+          });
+        } else if (operator === "startsWith") {
+          andConditions.push({
+            [key]: { $regex: new RegExp(`^${escapedVal}`, "i") },
+          });
+        } else {
+          andConditions.push({
+            [key]: { $regex: escapedVal, $options: "i" },
+          });
+        }
       }
-    } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-      andConditions.push({ assignedTo: userId });
-    }
-
-    if (createdBy) {
-      andConditions.push({ createdBy });
     }
   }
 
-  // 🔍 SEARCH
-  if (search) {
-    andConditions.push({
-      $or: [{ title: { $regex: search, $options: "i" } }, { TaskId: search }],
-    });
-  }
-
-  // 📊 STAT FILTER (🟢 FIXED STANDARD TASK OVERDUE FILTER)
+  // 📊 STAT FILTER (EXISTING LOGIC INTACT)
   if (stat === "overdue") {
     andConditions.push({
       $or: [
@@ -1172,7 +1817,6 @@ export const filterTasks = handleAsync(async (req, res) => {
       dueDate: { $gte: todayStart, $lte: todayEnd },
     });
   }
-
   if (stat === "completed") {
     query.status = "Completed";
   }
@@ -1180,43 +1824,34 @@ export const filterTasks = handleAsync(async (req, res) => {
     query.status = "Pending";
   }
 
-  // 📌 TAB CATEGORY
+  // 📌 TAB CATEGORY (EXISTING LOGIC INTACT)
   if (!stat) {
     if (taskCategory === "today_backlog") {
       const start = startOfDay(new Date());
       const end = endOfDay(new Date());
       andConditions.push({
         status: { $in: ["Pending", "Delayed", "Overdue"] },
-      });
-      andConditions.push({
         taskType: "DelegationTask",
-      });
-      andConditions.push({
         startDate: { $gte: start, $lte: end },
       });
     }
-
     if (taskCategory === "upcoming") {
       query.status = "Upcoming";
     }
-
     if (taskCategory === "completed") {
       query.status = "Completed";
     }
   }
 
-  // 📊 STATUS FILTER
+  // 📊 STATUS FILTER (EXISTING LOGIC INTACT)
   if (status && status !== "all") {
     query.status = status;
   }
 
-  // 🔁 TASK TYPE
+  // 🔁 TASK TYPE (EXISTING LOGIC INTACT)
   if (taskType === "RecurringTask") {
     query.taskType = "DelegationTask";
-    query.frequency = {
-      $exists: true,
-      $ne: null,
-    };
+    query.frequency = { $exists: true, $ne: null };
   } else if (taskType === "DelegationTask") {
     query.taskType = "DelegationTask";
     query.$or = [{ frequency: { $exists: false } }, { frequency: null }];
@@ -1228,37 +1863,36 @@ export const filterTasks = handleAsync(async (req, res) => {
     query.taskType = { $ne: "RecurringTask" };
   }
 
-  // 📅 DATE RANGE FILTER
+  // 📅 DATE RANGE FILTER (EXISTING LOGIC INTACT)
   if (startDate || endDate) {
     const filter = {};
-
-    if (startDate) {
-      filter.$gte = startOfDay(parseISO(startDate));
-    }
-
-    if (endDate) {
-      filter.$lte = endOfDay(parseISO(endDate));
-    }
-
-    andConditions.push({
-      startDate: filter,
-    });
-
-    andConditions.push({
-      dueDate: filter,
-    });
+    if (startDate) filter.$gte = startOfDay(parseISO(startDate));
+    if (endDate) filter.$lte = endOfDay(parseISO(endDate));
+    andConditions.push({ startDate: filter });
+    andConditions.push({ dueDate: filter });
   }
 
-  // ✅ MERGE CONDITIONS
+  if (query.status !== "Upcoming" && taskType !== "All") {
+    andConditions.push({ isVisible: true });
+  }
+
   if (andConditions.length > 0) {
     query.$and = andConditions;
   }
 
-  if (query.status !== "Upcoming" && taskType !== "All") {
-    andConditions.push({
-      isVisible: true,
-    });
-  }
+  // 🔃 BACKEND SORTING CONFIG
+  const ALLOWED_SORT_FIELDS = {
+    TaskId: "TaskId",
+    title: "title",
+    startDate: "startDate",
+    dueDate: "dueDate",
+    frequency: "frequency",
+    status: "status",
+    createdAt: "createdAt",
+  };
+  const sortField = ALLOWED_SORT_FIELDS[sortBy] || "createdAt";
+  const sortDir = sortOrder === "asc" ? 1 : -1;
+  const sortStage = { [sortField]: sortDir };
 
   // MODULE ENABLE CHECK
   const moduleSettings = await ModuleSetting.find({
@@ -1270,8 +1904,22 @@ export const filterTasks = handleAsync(async (req, res) => {
     return mod ? mod.isEnabled : true;
   };
 
-  const isFmsEnabled = isModuleEnabled("FMS_ENGINE");
   const isDoThisEnabled = isModuleEnabled("DO_THIS2");
+  const isFmsEnabled = isModuleEnabled("FMS_ENGINE");
+
+  // 🟢 Super Admin sees all recurring templates too
+  const recurringTemplateFilter = isSuperAdmin
+    ? {
+        taskType: "RecurringTask",
+        startDate: { $exists: true },
+        frequency: { $ne: "Daily" },
+      }
+    : {
+        taskType: "RecurringTask",
+        assignedTo: userId,
+        startDate: { $exists: true },
+        frequency: { $ne: "Daily" },
+      };
 
   const [tasks, total] = await Promise.all([
     isDoThisEnabled
@@ -1280,13 +1928,14 @@ export const filterTasks = handleAsync(async (req, res) => {
           .populate("assignedBy", "name email")
           .populate("departmentOfAssignToUser", "name")
           .populate("dependencyConfig.taskDependent", "title")
-          .sort({ createdAt: -1 })
+          .sort(sortStage)
+          .lean()
       : Promise.resolve([]),
 
     isDoThisEnabled ? Task.countDocuments(query) : Promise.resolve(0),
   ]);
 
-  // RECURRING TEMPLATES
+  // RECURRING TEMPLATES (EXISTING LOGIC INTACT)
   const recurringQuery = {
     taskType: "RecurringTask",
   };
@@ -1300,10 +1949,7 @@ export const filterTasks = handleAsync(async (req, res) => {
   const recurringTemplates = isDoThisEnabled
     ? await Task.find({
         ...recurringQuery,
-        taskType: "RecurringTask",
-        assignedTo: userId,
-        startDate: { $exists: true },
-        frequency: { $ne: "Daily" },
+        ...recurringTemplateFilter,
       })
         .populate("assignedTo", "name email department assignShift")
         .populate("assignedBy", "name email")
@@ -1478,7 +2124,7 @@ export const filterTasks = handleAsync(async (req, res) => {
     const startBoundary = startDate ? startOfDay(parseISO(startDate)) : null;
     const endBoundary = endDate ? endOfDay(parseISO(endDate)) : null;
 
-    filteredRecurring = futureRecurring.filter((task) => {
+    filteredRecurring = filteredRecurring.filter((task) => {
       const taskDate = new Date(task.virtualNextOccurrence || task.startDate);
 
       if (startBoundary && taskDate < startBoundary) return false;
@@ -1508,23 +2154,25 @@ export const filterTasks = handleAsync(async (req, res) => {
     );
   }
 
-  // FMS TASKS QUERY
+  // FMS TASKS QUERY (EXISTING LOGIC INTACT)
   const fmsQuery = { isVisible: { $ne: false } };
 
-  if (creatorOrAssignorId) {
-    fmsQuery.$or = [
-      { updatedBy: creatorOrAssignorId },
-      { assignedTo: creatorOrAssignorId },
-    ];
-  } else if (departmentId) {
-    const usersInDept = await User.find({ department: departmentId }).select(
-      "_id",
-    );
-    fmsQuery.assignedTo = { $in: usersInDept.map((u) => u._id) };
-  } else if (userId) {
-    fmsQuery.assignedTo = userId;
+  if (!isSuperAdmin) {
+    if (creatorOrAssignorId) {
+      fmsQuery.$or = [
+        { updatedBy: creatorOrAssignorId },
+        { assignedTo: creatorOrAssignorId },
+      ];
+    } else if (departmentId) {
+      const usersInDept = await User.find({ department: departmentId }).select(
+        "_id",
+      );
+      fmsQuery.assignedTo = { $in: usersInDept.map((u) => u._id) };
+    } else if (userId) {
+      fmsQuery.assignedTo = userId;
+    }
+    if (createdBy) fmsQuery.updatedBy = createdBy;
   }
-  if (createdBy) fmsQuery.updatedBy = createdBy;
 
   if (search) {
     fmsQuery.$or = [
@@ -1545,7 +2193,6 @@ export const filterTasks = handleAsync(async (req, res) => {
     ];
   }
 
-  // 📊 STAT FILTER (🟢 FIXED FMS TASK OVERDUE FILTER)
   if (stat === "overdue") {
     fmsQuery.$or = [
       { status: "Overdue" },
@@ -1604,26 +2251,6 @@ export const filterTasks = handleAsync(async (req, res) => {
       ? FmsInstanceTask.countDocuments(fmsQuery)
       : Promise.resolve(0),
   ]);
-
-  const mappedFmsTasks = isFmsEnabled
-    ? fmsTasks.map((task) => ({
-        ...task,
-        _id: task._id,
-        TaskId: task.taskId,
-        title: task.description,
-        description: task.description,
-        startDate: task.plannedStartDate,
-        dueDate: task.plannedDueDate,
-        status: task.status,
-        assignedTo: task.assignedTo,
-        assignedBy: task.assignedBy || null,
-        departmentOfAssignToUser: task.departmentOfAssignToUser,
-        taskType: "FmsInstanceTask",
-        isVisible: task.isVisible,
-        checklist: task.checklist || [],
-        createdAt: task.createdAt,
-      }))
-    : [];
 
   let allTasks = [...tasks];
 
@@ -1656,11 +2283,15 @@ export const filterTasks = handleAsync(async (req, res) => {
 export const filterFMSTasks = handleAsync(async (req, res) => {
   const {
     userId,
-    role,
+    role: rawRole,
+    isSuper = false,
     page = 1,
     limit = 10,
     search,
     filters = {},
+    columnFilters = [],
+    sortBy,
+    sortOrder = "desc",
     creatorOrAssignorId,
     departmentId,
     createdBy,
@@ -1669,11 +2300,21 @@ export const filterFMSTasks = handleAsync(async (req, res) => {
     endDate,
   } = req.body;
 
-  const skip = (page - 1) * limit;
+  const isAllLimit = String(limit).toLowerCase() === "all";
+  const numericPage = Number(page) || 1;
+  const numericLimit = isAllLimit ? 0 : Number(limit) || 10;
+  const skip = isAllLimit ? 0 : (numericPage - 1) * numericLimit;
 
-  const { stat, taskCategory, status, taskType } = filters;
+  const normalizedRole = rawRole ? rawRole.trim().toLowerCase() : "";
+  const isSuperAdmin =
+    Boolean(isSuper) ||
+    normalizedRole === "super" ||
+    normalizedRole === "super admin" ||
+    normalizedRole === "superadmin";
 
-  const now = new Date(); // 🟢 Exact current date & time
+  const { stat, taskCategory, status } = filters;
+
+  const now = new Date();
   const todayStart = startOfDay(now);
   const todayEnd = endOfDay(now);
 
@@ -1699,61 +2340,164 @@ export const filterFMSTasks = handleAsync(async (req, res) => {
     isVisible: { $ne: false },
     status: { $nin: ["Terminated"] },
   };
+  const andConditions = [];
 
-  // USER FILTERS
-  if (creatorOrAssignorId) {
-    fmsQuery.$or = [
-      { updatedBy: creatorOrAssignorId },
-      { assignedTo: creatorOrAssignorId },
-    ];
-  } else if (departmentId) {
-    const usersInDept = await User.find({ department: departmentId }).select(
-      "_id",
-    );
-    fmsQuery.assignedTo = { $in: usersInDept.map((u) => u._id) };
-  } else if (userId) {
-    fmsQuery.assignedTo = userId;
+  // 🟢 SUPER ADMIN CHECK: Bypass userId / departmentId restrictions
+  if (!isSuperAdmin) {
+    if (creatorOrAssignorId) {
+      andConditions.push({
+        $or: [
+          { updatedBy: creatorOrAssignorId },
+          { assignedTo: creatorOrAssignorId },
+        ],
+      });
+    } else if (departmentId && mongoose.Types.ObjectId.isValid(departmentId)) {
+      const usersInDept = await User.find({ department: departmentId }).select(
+        "_id",
+      );
+      const userIds = usersInDept.map((u) => u._id);
+
+      if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+        if (userIds.some((id) => id.equals(userId))) {
+          andConditions.push({ assignedTo: userId });
+        } else {
+          return res.status(200).json({
+            success: true,
+            data: [],
+            totalTasks: 0,
+            currentPage: isAllLimit ? 1 : numericPage,
+            totalPages: 0,
+          });
+        }
+      } else {
+        andConditions.push({ assignedTo: { $in: userIds } });
+      }
+    } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+      andConditions.push({ assignedTo: userId });
+    }
+
+    if (createdBy) andConditions.push({ updatedBy: createdBy });
+    if (assignedBy) andConditions.push({ assignedBy });
   }
-  if (createdBy) fmsQuery.updatedBy = createdBy;
-  if (assignedBy) fmsQuery.assignedBy = assignedBy;
 
-  // SEARCH
-  if (search) {
-    fmsQuery.$or = [
-      { description: { $regex: search, $options: "i" } },
-      { taskId: search },
-    ];
+  // 🔍 GLOBAL SEARCH (Mapped to FMS fields)
+  if (search && search.trim()) {
+    const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    andConditions.push({
+      $or: [
+        { description: { $regex: escaped, $options: "i" } },
+        { taskId: { $regex: escaped, $options: "i" } },
+      ],
+    });
   }
 
-  // STATUS
-  if (status && status !== "all") fmsQuery.status = status;
+  // 🎯 UNIVERSAL COLUMN FILTERS (Mapped to FMS schema fields)
+  if (Array.isArray(columnFilters) && columnFilters.length > 0) {
+    for (const cf of columnFilters) {
+      const { key, operator, value } = cf || {};
+      if (!key || value === undefined || value === null || value === "")
+        continue;
 
-  // DATE RANGE
+      const escapedVal = String(value)
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      const fmsKey =
+        key === "TaskId"
+          ? "taskId"
+          : key === "title"
+            ? "description"
+            : key === "startDate"
+              ? "plannedStartDate"
+              : key === "dueDate"
+                ? "plannedDueDate"
+                : key;
+
+      if (fmsKey === "assignedBy" || fmsKey === "assignedTo") {
+        if (mongoose.Types.ObjectId.isValid(value)) {
+          andConditions.push({ [fmsKey]: value });
+        } else {
+          const matchedUsers = await User.find({
+            name: { $regex: escapedVal, $options: "i" },
+          })
+            .select("_id")
+            .lean();
+          andConditions.push({
+            [fmsKey]: { $in: matchedUsers.map((u) => u._id) },
+          });
+        }
+      } else if (
+        fmsKey === "plannedStartDate" ||
+        fmsKey === "plannedDueDate"
+      ) {
+        const parsed = parseISO(String(value));
+        if (!Number.isNaN(parsed.getTime())) {
+          if (operator === "before") {
+            andConditions.push({ [fmsKey]: { $lt: startOfDay(parsed) } });
+          } else if (operator === "after") {
+            andConditions.push({ [fmsKey]: { $gt: endOfDay(parsed) } });
+          } else {
+            andConditions.push({
+              [fmsKey]: { $gte: startOfDay(parsed), $lte: endOfDay(parsed) },
+            });
+          }
+        }
+      } else if (fmsKey === "type") {
+        if (value === "Delegation" || value === "Recurring") {
+          andConditions.push({ _id: null });
+        }
+      } else {
+        if (operator === "equals") {
+          andConditions.push({
+            [fmsKey]: { $regex: new RegExp(`^${escapedVal}$`, "i") },
+          });
+        } else if (operator === "notEquals") {
+          andConditions.push({
+            [fmsKey]: { $not: new RegExp(`^${escapedVal}$`, "i") },
+          });
+        } else if (operator === "startsWith") {
+          andConditions.push({
+            [fmsKey]: { $regex: new RegExp(`^${escapedVal}`, "i") },
+          });
+        } else {
+          andConditions.push({
+            [fmsKey]: { $regex: escapedVal, $options: "i" },
+          });
+        }
+      }
+    }
+  }
+
+  // 📅 DATE RANGE
   if (startDate || endDate) {
     const dateFilter = {};
     if (startDate) dateFilter.$gte = startOfDay(parseISO(startDate));
     if (endDate) dateFilter.$lte = endOfDay(parseISO(endDate));
-    fmsQuery.$or = [
-      { plannedStartDate: dateFilter },
-      { plannedDueDate: dateFilter },
-    ];
+    andConditions.push({
+      $or: [
+        { plannedStartDate: dateFilter },
+        { plannedDueDate: dateFilter },
+      ],
+    });
   }
 
-  // =========================
-  // 📊 STATUS / STAT FILTER (🟢 FIXED OVERDUE FILTER)
-  // =========================
+  // 📊 STATUS / STAT FILTER
   if (stat === "overdue") {
-    fmsQuery.$or = [
-      { status: "Overdue" },
-      {
-        plannedDueDate: { $lt: now },
-        status: { $nin: ["Completed", "Stopped", "Not Done"] },
-      },
-    ];
+    andConditions.push({
+      $or: [
+        { status: "Overdue" },
+        {
+          plannedDueDate: { $lt: now },
+          status: { $nin: ["Completed", "Stopped", "Not Done", "Terminated"] },
+        },
+      ],
+    });
   }
 
   if (stat === "dueToday") {
-    fmsQuery.plannedDueDate = { $gte: todayStart, $lte: todayEnd };
+    andConditions.push({
+      plannedDueDate: { $gte: todayStart, $lte: todayEnd },
+    });
   }
 
   if (stat === "completed") {
@@ -1764,16 +2508,16 @@ export const filterFMSTasks = handleAsync(async (req, res) => {
     fmsQuery.status = "Pending";
   }
 
-  // =========================
   // 📌 TAB CATEGORY
-  // =========================
   if (!stat) {
     if (taskCategory === "today_backlog") {
       const start = startOfDay(new Date());
       const end = endOfDay(new Date());
 
       fmsQuery.status = { $in: ["Pending", "Delayed", "Overdue"] };
-      fmsQuery.plannedStartDate = { $gte: start, $lte: end };
+      andConditions.push({
+        plannedStartDate: { $gte: start, $lte: end },
+      });
     }
 
     if (taskCategory === "upcoming") {
@@ -1790,22 +2534,42 @@ export const filterFMSTasks = handleAsync(async (req, res) => {
     fmsQuery.status = status;
   }
 
+  if (andConditions.length > 0) {
+    fmsQuery.$and = andConditions;
+  }
+
+  // 🔃 BACKEND SORTING CONFIG (Mapped to FMS schema fields)
+  const ALLOWED_FMS_SORT_FIELDS = {
+    TaskId: "taskId",
+    title: "description",
+    startDate: "plannedStartDate",
+    dueDate: "plannedDueDate",
+    frequency: "frequency",
+    status: "status",
+    createdAt: "createdAt",
+  };
+  const sortField = ALLOWED_FMS_SORT_FIELDS[sortBy] || "createdAt";
+  const sortDir = sortOrder === "asc" ? 1 : -1;
+
   // =========================
   // EXECUTE QUERIES
   // =========================
+  let fmsFindQuery = isFmsEnabled
+    ? FmsInstanceTask.find(fmsQuery)
+        .populate("assignedTo", "name email department assignShift")
+        .populate("assignedBy", "name email")
+        .populate("notDoneBy", "name email")
+        .populate("updatedBy", "name email")
+        .populate("departmentOfAssignToUser", "name")
+        .sort({ [sortField]: sortDir })
+    : null;
+
+  if (fmsFindQuery && !isAllLimit) {
+    fmsFindQuery = fmsFindQuery.skip(skip).limit(numericLimit);
+  }
+
   const [fmsTasks, fmsTotal] = await Promise.all([
-    isFmsEnabled
-      ? FmsInstanceTask.find(fmsQuery)
-          .populate("assignedTo", "name email department assignShift")
-          .populate("assignedBy", "name email")
-          .populate("notDoneBy", "name email")
-          .populate("updatedBy", "name email")
-          .populate("departmentOfAssignToUser", "name")
-          .sort({ createdAt: -1 })
-          .skip(skip)
-          .limit(Number(limit))
-          .lean()
-      : Promise.resolve([]),
+    fmsFindQuery ? fmsFindQuery.lean() : Promise.resolve([]),
     isFmsEnabled
       ? FmsInstanceTask.countDocuments(fmsQuery)
       : Promise.resolve(0),
@@ -1835,16 +2599,25 @@ export const filterFMSTasks = handleAsync(async (req, res) => {
     success: true,
     data: mappedFmsTasks,
     totalTasks: fmsTotal,
-    currentPage: Number(page),
-    totalPages: Math.ceil(fmsTotal / limit),
+    currentPage: isAllLimit ? 1 : numericPage,
+    totalPages: isAllLimit
+      ? fmsTotal > 0
+        ? 1
+        : 0
+      : Math.ceil(fmsTotal / numericLimit),
   });
 });
 //**export my task */
 export const exportMYTasks = handleAsync(async (req, res) => {
   const {
     userId,
+    role: rawRole,
+    isSuper = false,
     search,
     filters = {},
+    columnFilters = [],
+    sortBy,
+    sortOrder = "desc",
     creatorOrAssignorId,
     departmentId,
     createdBy,
@@ -1853,73 +2626,153 @@ export const exportMYTasks = handleAsync(async (req, res) => {
     endDate,
   } = req.body;
 
+  const normalizedRole = rawRole ? rawRole.trim().toLowerCase() : "";
+  const isSuperAdmin =
+    Boolean(isSuper) ||
+    normalizedRole === "super" ||
+    normalizedRole === "super admin" ||
+    normalizedRole === "superadmin";
+
   const { stat, taskCategory, status, taskType } = filters;
 
   const query = { isVisible: { $ne: false }, isDeleted: { $ne: true } };
   const andConditions = [];
 
-  const todayStart = startOfDay(new Date());
-  const todayEnd = endOfDay(new Date());
-  if (creatorOrAssignorId) {
+  const now = new Date();
+  const todayStart = startOfDay(now);
+  const todayEnd = endOfDay(now);
+
+  // 🟢 SUPER ADMIN CHECK: Bypass userId / departmentId restrictions so all tasks are visible
+  if (!isSuperAdmin) {
+    if (creatorOrAssignorId) {
+      andConditions.push({
+        $or: [
+          { createdBy: creatorOrAssignorId },
+          { assignedBy: creatorOrAssignorId },
+        ],
+      });
+    } else {
+      if (departmentId && mongoose.Types.ObjectId.isValid(departmentId)) {
+        const usersInDept = await User.find({
+          department: departmentId,
+        }).select("_id");
+        const userIds = usersInDept.map((u) => u._id);
+
+        if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+          if (userIds.some((id) => id.equals(userId))) {
+            andConditions.push({ assignedTo: userId });
+          } else {
+            return res.status(200).json({
+              success: true,
+              data: [],
+              total: 0,
+            });
+          }
+        } else {
+          andConditions.push({ assignedTo: { $in: userIds } });
+        }
+      } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+        andConditions.push({ assignedTo: userId });
+      }
+
+      if (createdBy) {
+        andConditions.push({ createdBy });
+      }
+    }
+  }
+
+  // 🔍 GLOBAL SEARCH (Exact match with filterTasks)
+  if (search && search.trim()) {
+    const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     andConditions.push({
       $or: [
-        { createdBy: creatorOrAssignorId },
-        { assignedBy: creatorOrAssignorId },
+        { title: { $regex: escaped, $options: "i" } },
+        { TaskId: { $regex: escaped, $options: "i" } },
       ],
     });
-  } else {
-    if (departmentId && mongoose.Types.ObjectId.isValid(departmentId)) {
-      const usersInDept = await User.find({ department: departmentId }).select(
-        "_id",
-      );
-      const userIds = usersInDept.map((u) => u._id);
+  }
 
-      if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-        if (userIds.some((id) => id.equals(userId))) {
-          andConditions.push({ assignedTo: userId });
+  // 🎯 UNIVERSAL COLUMN FILTERS (Exact match with filterTasks)
+  if (Array.isArray(columnFilters) && columnFilters.length > 0) {
+    for (const cf of columnFilters) {
+      const { key, operator, value } = cf || {};
+      if (!key || value === undefined || value === null || value === "")
+        continue;
+
+      const escapedVal = String(value)
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      if (key === "assignedBy" || key === "assignedTo") {
+        if (mongoose.Types.ObjectId.isValid(value)) {
+          andConditions.push({ [key]: value });
         } else {
-          return res.status(200).json({
-            success: true,
-            data: [],
-            totalTasks: 0,
+          const matchedUsers = await User.find({
+            name: { $regex: escapedVal, $options: "i" },
+          })
+            .select("_id")
+            .lean();
+          andConditions.push({
+            [key]: { $in: matchedUsers.map((u) => u._id) },
+          });
+        }
+      } else if (key === "startDate" || key === "dueDate") {
+        const parsed = parseISO(String(value));
+        if (!Number.isNaN(parsed.getTime())) {
+          if (operator === "before") {
+            andConditions.push({ [key]: { $lt: startOfDay(parsed) } });
+          } else if (operator === "after") {
+            andConditions.push({ [key]: { $gt: endOfDay(parsed) } });
+          } else {
+            andConditions.push({
+              [key]: { $gte: startOfDay(parsed), $lte: endOfDay(parsed) },
+            });
+          }
+        }
+      } else if (key === "type") {
+        if (value === "Recurring") {
+          andConditions.push({ frequency: { $exists: true, $ne: null } });
+        } else if (value === "Delegation") {
+          andConditions.push({
+            $or: [{ frequency: { $exists: false } }, { frequency: null }],
           });
         }
       } else {
-        andConditions.push({ assignedTo: { $in: userIds } });
+        if (operator === "equals") {
+          andConditions.push({
+            [key]: { $regex: new RegExp(`^${escapedVal}$`, "i") },
+          });
+        } else if (operator === "notEquals") {
+          andConditions.push({
+            [key]: { $not: new RegExp(`^${escapedVal}$`, "i") },
+          });
+        } else if (operator === "startsWith") {
+          andConditions.push({
+            [key]: { $regex: new RegExp(`^${escapedVal}`, "i") },
+          });
+        } else {
+          andConditions.push({
+            [key]: { $regex: escapedVal, $options: "i" },
+          });
+        }
       }
-    } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-      andConditions.push({ assignedTo: userId });
-    }
-
-    if (createdBy) {
-      andConditions.push({ createdBy });
     }
   }
 
-  // 🔍 SEARCH
-  if (search) {
-    andConditions.push({
-      $or: [{ title: { $regex: search, $options: "i" } }, { TaskId: search }],
-    });
-  }
-
-  // 📊 STAT FILTER
+  // 📊 STAT FILTER (Exact match with filterTasks)
   if (stat === "overdue") {
     andConditions.push({
       $or: [
+        { status: "Overdue" },
         {
-          taskType: "DelegationTask",
-          dueDate: { $lt: todayStart },
+          dueDate: { $lt: now },
+          status: { $nin: ["Completed", "Stopped", "Not Done"] },
         },
         {
-          taskType: "RecurringTask",
-          endDate: { $lt: todayStart },
+          endDate: { $lt: now },
+          status: { $nin: ["Completed", "Stopped", "Not Done"] },
         },
       ],
-    });
-
-    andConditions.push({
-      status: { $ne: "Completed" },
     });
   }
   if (stat === "dueToday") {
@@ -1927,7 +2780,6 @@ export const exportMYTasks = handleAsync(async (req, res) => {
       dueDate: { $gte: todayStart, $lte: todayEnd },
     });
   }
-
   if (stat === "completed") {
     query.status = "Completed";
   }
@@ -1935,81 +2787,79 @@ export const exportMYTasks = handleAsync(async (req, res) => {
     query.status = "Pending";
   }
 
-  // 📌 TAB CATEGORY
+  // 📌 TAB CATEGORY (Exact match with filterTasks)
   if (!stat) {
     if (taskCategory === "today_backlog") {
       const start = startOfDay(new Date());
       const end = endOfDay(new Date());
       andConditions.push({
         status: { $in: ["Pending", "Delayed", "Overdue"] },
-      });
-      andConditions.push({
         taskType: "DelegationTask",
-      });
-      andConditions.push({
         startDate: { $gte: start, $lte: end },
       });
     }
-
     if (taskCategory === "upcoming") {
       query.status = "Upcoming";
     }
-
     if (taskCategory === "completed") {
       query.status = "Completed";
     }
   }
 
-  // 📊 STATUS FILTER
+  // 📊 STATUS FILTER (Exact match with filterTasks)
   if (status && status !== "all") {
     query.status = status;
   }
 
-  // 🔁 TASK TYPE
+  // 🔁 TASK TYPE (Exact match with filterTasks)
   if (taskType === "RecurringTask") {
-    // User only wants virtual upcoming recurring tasks
-    query.taskType = "__NO_TASKS__"; // impossible value
-  } else if (taskType) {
-    query.taskType = taskType;
+    query.taskType = "DelegationTask";
+    query.frequency = { $exists: true, $ne: null };
+  } else if (taskType === "DelegationTask") {
+    query.taskType = "DelegationTask";
+    query.$or = [{ frequency: { $exists: false } }, { frequency: null }];
+  } else if (taskType === "All") {
+    query.taskType = "DelegationTask";
+  } else if (taskType === "recurring") {
+    query.taskType = "RecurringTask";
   } else {
-    // default hide recurring templates
     query.taskType = { $ne: "RecurringTask" };
   }
-  // 📅 DATE RANGE FILTER (startDate OR dueDate)
-  // 📅 DATE RANGE FILTER (FIXED)
+
+  // 📅 DATE RANGE FILTER (Exact match with filterTasks)
   if (startDate || endDate) {
     const filter = {};
-
-    if (startDate) {
-      filter.$gte = startOfDay(parseISO(startDate));
-    }
-
-    if (endDate) {
-      filter.$lte = endOfDay(parseISO(endDate));
-    }
-
-    andConditions.push({
-      startDate: filter, // ✅ start must be inside
-    });
-
-    andConditions.push({
-      dueDate: filter, // ✅ due must be inside
-    });
+    if (startDate) filter.$gte = startOfDay(parseISO(startDate));
+    if (endDate) filter.$lte = endOfDay(parseISO(endDate));
+    andConditions.push({ startDate: filter });
+    andConditions.push({ dueDate: filter });
   }
 
-  // ✅ MERGE CONDITIONS
+  if (query.status !== "Upcoming" && taskType !== "All") {
+    andConditions.push({ isVisible: true });
+  }
+
   if (andConditions.length > 0) {
     query.$and = andConditions;
   }
-  if (query.status !== "Upcoming") {
-    query.isVisible = true;
-  }
-  // =========================
-  // MODULE ENABLE CHECK
-  // =========================
 
+  // 🔃 BACKEND SORTING CONFIG (Exact match with filterTasks)
+  const ALLOWED_SORT_FIELDS = {
+    TaskId: "TaskId",
+    title: "title",
+    startDate: "startDate",
+    dueDate: "dueDate",
+    frequency: "frequency",
+    status: "status",
+    createdAt: "createdAt",
+  };
+  const sortField = ALLOWED_SORT_FIELDS[sortBy] || "createdAt";
+  const sortDir = sortOrder === "asc" ? 1 : -1;
+  const sortStage = { [sortField]: sortDir };
+
+  // MODULE ENABLE CHECK
   const moduleSettings = await ModuleSetting.find({
-    moduleKey: { $in: ["FMS_ENGINE", "DO_THIS2"] },
+    moduleKey: { $in: ["DO_THIS2"] },
   }).lean();
 
   const isModuleEnabled = (key) => {
@@ -2017,47 +2867,47 @@ export const exportMYTasks = handleAsync(async (req, res) => {
     return mod ? mod.isEnabled : true;
   };
 
-  const isFmsEnabled = isModuleEnabled("FMS_ENGINE");
   const isDoThisEnabled = isModuleEnabled("DO_THIS2");
 
-  // query.taskType = { $ne: "RecurringTask" };
-  // 🚀 QUERY EXECUTION
-  const [tasks, total] = await Promise.all([
-    isDoThisEnabled
-      ? Task.find(query) // 🔥 Only visible tasks
-          .populate("assignedTo", "name email department assignShift")
-          .populate("assignedBy", "name email")
-          .populate("departmentOfAssignToUser", "name")
-          .populate("dependencyConfig.taskDependent", "title")
-          .sort({ createdAt: -1 })
-      : Promise.resolve([]),
+  // 🟢 Super Admin sees all recurring templates too
+  const recurringTemplateFilter = isSuperAdmin
+    ? {
+        taskType: "RecurringTask",
+        startDate: { $exists: true },
+        frequency: { $ne: "Daily" },
+      }
+    : {
+        taskType: "RecurringTask",
+        assignedTo: userId,
+        startDate: { $exists: true },
+        frequency: { $ne: "Daily" },
+      };
 
-    // .skip(skip)
-    // .limit(limit)
-    isDoThisEnabled ? Task.countDocuments(query) : Promise.resolve(0), // 🔥 Count only visible
-  ]);
-  //**get recurring task in upcoming section  */
-  // 🔥 STEP 2: Get recurring TEMPLATES (not instances)
+  const tasks = isDoThisEnabled
+    ? await Task.find(query)
+        .populate("assignedTo", "name email department assignShift")
+        .populate("assignedBy", "name email")
+        .populate("departmentOfAssignToUser", "name")
+        .populate("dependencyConfig.taskDependent", "title")
+        .sort(sortStage)
+        .lean()
+    : [];
+
+  // RECURRING TEMPLATES (Exact match with filterTasks)
   const recurringQuery = {
     taskType: "RecurringTask",
   };
 
-  // reuse same AND conditions except date + taskType
   if (andConditions.length > 0) {
     recurringQuery.$and = andConditions.filter((cond) => {
-      // ❌ remove date filters
       return !(cond.startDate || cond.dueDate);
     });
   }
+
   const recurringTemplates = isDoThisEnabled
     ? await Task.find({
         ...recurringQuery,
-        taskType: "RecurringTask",
-        // Apply your userId/departmentId filters here
-        assignedTo: userId, // or your filter logic
-        // isVisible: true,
-        startDate: { $exists: true },
-        frequency: { $ne: "Daily" },
+        ...recurringTemplateFilter,
       })
         .populate("assignedTo", "name email department assignShift")
         .populate("assignedBy", "name email")
@@ -2065,22 +2915,23 @@ export const exportMYTasks = handleAsync(async (req, res) => {
         .populate("dependencyConfig.taskDependent", "title")
         .lean()
     : [];
+
   const recurringIds = recurringTemplates.map((t) => t._id);
 
   const existingInstances = await Task.find({
     recurrenceTaskId: { $in: recurringIds },
     taskType: "DelegationTask",
   }).select("recurrenceTaskId startDate");
-  const existingMap = new Map();
 
+  const existingMap = new Map();
   existingInstances.forEach((task) => {
     const key = `${task.recurrenceTaskId}_${format(
       startOfDay(task.startDate),
       "yyyy-MM-dd",
     )}`;
-
     existingMap.set(key, true);
   });
+
   const getNextOccurrence = async (template, existingMap) => {
     const today = startOfDay(new Date());
 
@@ -2094,14 +2945,12 @@ export const exportMYTasks = handleAsync(async (req, res) => {
             : 120;
 
     const activationDate = startOfDay(new Date(template.startDate));
-
     let searchDate = today > activationDate ? today : activationDate;
 
     const templateEndDate = template.endDate
       ? endOfDay(new Date(template.endDate))
       : null;
 
-    // user shift
     const workShift = await WorkShift.findById(
       template.assignedTo?.assignShift,
     );
@@ -2121,47 +2970,50 @@ export const exportMYTasks = handleAsync(async (req, res) => {
 
       let isValid = false;
 
-      // ==================================================
-      // DAILY
-      // ==================================================
       if (template.frequency === "Daily") {
         isValid = true;
-      }
-
-      // ==================================================
-      // WEEKLY
-      // ==================================================
-      else if (template.frequency === "Weekly") {
+      } else if (template.frequency === "Weekly") {
         const currentDay = format(date, "EEEE").toLowerCase();
-
         isValid = template.weekDays?.includes(currentDay);
-      }
+      } else if (template.frequency === "Bi-weekly") {
+        const weekDays = [
+          "sunday",
+          "monday",
+          "tuesday",
+          "wednesday",
+          "thursday",
+          "friday",
+          "saturday",
+        ];
 
-      // ==================================================
-      // FORTNIGHTLY
-      // ==================================================
-      else if (template.frequency === "Fortnightly") {
+        const startIndex = weekDays.indexOf(
+          template.weekStartDay?.toLowerCase(),
+        );
+
+        if (startIndex === -1) {
+          isValid = false;
+        } else {
+          const repeatAfter = Number(template.repeatAfter || 0);
+          const currentIndex = date.getDay();
+
+          if (currentIndex === startIndex) {
+            isValid = true;
+          } else {
+            const secondIndex = (startIndex + repeatAfter) % 7;
+            isValid = currentIndex === secondIndex;
+          }
+        }
+      } else if (template.frequency === "Fortnightly") {
         const currentDay = format(date, "EEEE").toLowerCase();
-
         const daysDiff = differenceInCalendarDays(date, activationDate);
 
         isValid =
           daysDiff >= 0 &&
           daysDiff % 14 === 0 &&
           template.weekDays?.includes(currentDay);
-      }
-
-      // ==================================================
-      // MONTHLY
-      // ==================================================
-      else if (template.frequency === "Monthly") {
+      } else if (template.frequency === "Monthly") {
         isValid = date.getDate() === activationDate.getDate();
-      }
-
-      // ==================================================
-      // QUARTERLY
-      // ==================================================
-      else if (template.frequency === "Quarterly") {
+      } else if (template.frequency === "Quarterly") {
         const monthsDiff =
           (date.getFullYear() - activationDate.getFullYear()) * 12 +
           (date.getMonth() - activationDate.getMonth());
@@ -2170,12 +3022,7 @@ export const exportMYTasks = handleAsync(async (req, res) => {
           monthsDiff >= 0 &&
           monthsDiff % 3 === 0 &&
           date.getDate() === activationDate.getDate();
-      }
-
-      // ==================================================
-      // HALF YEARLY
-      // ==================================================
-      else if (template.frequency === "Half Yearly") {
+      } else if (template.frequency === "Half Yearly") {
         const monthsDiff =
           (date.getFullYear() - activationDate.getFullYear()) * 12 +
           (date.getMonth() - activationDate.getMonth());
@@ -2184,12 +3031,7 @@ export const exportMYTasks = handleAsync(async (req, res) => {
           monthsDiff >= 0 &&
           monthsDiff % 6 === 0 &&
           date.getDate() === activationDate.getDate();
-      }
-
-      // ==================================================
-      // YEARLY
-      // ==================================================
-      else if (template.frequency === "Yearly") {
+      } else if (template.frequency === "Yearly") {
         isValid =
           date.getMonth() === activationDate.getMonth() &&
           date.getDate() === activationDate.getDate();
@@ -2197,40 +3039,24 @@ export const exportMYTasks = handleAsync(async (req, res) => {
 
       if (!isValid) continue;
 
-      // ==================================================
-      // CHECK HOLIDAY / WORKING DAY
-      // ==================================================
-
       const isHolidayDate = await isHoliday(date, targetUserId);
-
       const isWorking = await isWorkingDay(date, workShift, targetUserId);
 
       if (isHolidayDate || !isWorking) {
-        // Weekly/Fortnightly:
-        // skip this weekday and continue searching
-        if (template.frequency === "Weekly") {
-          continue;
-        }
-
-        // Monthly/Quarterly/HalfYearly/Yearly:
-        // push to next working day
+        if (template.frequency === "Weekly") continue;
         date = await getNextWorkingDate(date, workShift, targetUserId);
       }
-      // ==================================================
-      // SKIP already created occurrence
-      // ==================================================
 
       const key = `${template._id}_${format(startOfDay(date), "yyyy-MM-dd")}`;
 
-      if (existingMap.has(key)) {
-        continue;
-      }
+      if (existingMap.has(key)) continue;
 
       return date;
     }
 
     return null;
   };
+
   const futureRecurring = await Promise.all(
     recurringTemplates.map(async (template) => {
       const nextOccurrence = await getNextOccurrence(template, existingMap);
@@ -2239,19 +3065,12 @@ export const exportMYTasks = handleAsync(async (req, res) => {
 
       return {
         ...template,
-
         originalTaskType: template.taskType,
-
         taskType: "FutureRecurringTask",
-
         displayTaskType: "DelegationTask",
-
         startDate: nextOccurrence,
-
         dueDate: nextOccurrence,
-
         status: "Upcoming",
-
         isVirtualRecurring: true,
       };
     }),
@@ -2263,7 +3082,7 @@ export const exportMYTasks = handleAsync(async (req, res) => {
     const startBoundary = startDate ? startOfDay(parseISO(startDate)) : null;
     const endBoundary = endDate ? endOfDay(parseISO(endDate)) : null;
 
-    filteredRecurring = futureRecurring.filter((task) => {
+    filteredRecurring = filteredRecurring.filter((task) => {
       const taskDate = new Date(task.virtualNextOccurrence || task.startDate);
 
       if (startBoundary && taskDate < startBoundary) return false;
@@ -2273,169 +3092,34 @@ export const exportMYTasks = handleAsync(async (req, res) => {
     });
   }
 
-  // 🔥 APPLY SAME FILTERS as main query
   let finalVirtualRecurring = filteredRecurring;
 
-  // 1. STATUS FILTER
   if (status && status !== "all") {
     finalVirtualRecurring = finalVirtualRecurring.filter(
       (task) => task.status === status,
     );
   }
 
-  // 2. TASK TYPE FILTER
   if (taskType) {
     finalVirtualRecurring = finalVirtualRecurring.filter(
       (task) => task.taskType === taskType || task.isVirtualRecurring,
     );
   }
 
-  // 3. OTHER FILTERS (search, stat, etc.)
   if (search) {
     finalVirtualRecurring = finalVirtualRecurring.filter((task) =>
       task.title.toLowerCase().includes(search.toLowerCase()),
     );
   }
 
-  //**GETING FMS TASKS */
-  const fmsQuery = { isVisible: { $ne: false } };
-
-  // USER FILTERS
-  if (creatorOrAssignorId) {
-    fmsQuery.$or = [
-      { updatedBy: creatorOrAssignorId },
-      { assignedTo: creatorOrAssignorId },
-    ];
-  } else if (departmentId) {
-    const usersInDept = await User.find({ department: departmentId }).select(
-      "_id",
-    );
-    fmsQuery.assignedTo = { $in: usersInDept.map((u) => u._id) };
-  } else if (userId) {
-    fmsQuery.assignedTo = userId;
-  }
-  if (createdBy) fmsQuery.updatedBy = createdBy;
-
-  // SEARCH
-  if (search) {
-    fmsQuery.$or = [
-      { description: { $regex: search, $options: "i" } },
-      { taskId: search },
-    ];
-  }
-
-  // STATUS
-  if (status && status !== "all") fmsQuery.status = status;
-
-  // DATE RANGE
-  if (startDate || endDate) {
-    const dateFilter = {};
-    if (startDate) dateFilter.$gte = startOfDay(parseISO(startDate));
-    if (endDate) dateFilter.$lte = endOfDay(parseISO(endDate));
-    fmsQuery.$or = [
-      { plannedStartDate: dateFilter },
-      { plannedDueDate: dateFilter },
-    ];
-  }
-
-  // =========================
-  // 📊 STATUS / STAT FILTER
-  // =========================
-  if (stat === "overdue") {
-    fmsQuery.plannedDueDate = { $lt: todayStart };
-    fmsQuery.status = { $nin: ["Completed", "Stopped"] };
-  }
-
-  if (stat === "dueToday") {
-    fmsQuery.plannedDueDate = { $gte: todayStart, $lte: todayEnd };
-  }
-
-  if (stat === "completed") {
-    fmsQuery.status = "Completed";
-  }
-
-  if (stat === "pending") {
-    fmsQuery.status = "Pending";
-  }
-
-  // =========================
-  // 📌 TAB CATEGORY
-  // =========================
-  if (!stat) {
-    if (taskCategory === "today_backlog") {
-      const start = startOfDay(new Date());
-      const end = endOfDay(new Date());
-
-      fmsQuery.status = { $in: ["Pending", "Delayed", "Overdue"] };
-      fmsQuery.plannedStartDate = { $gte: start, $lte: end };
-    }
-
-    if (taskCategory === "upcoming") {
-      fmsQuery.status = "Upcoming";
-    }
-
-    if (taskCategory === "completed") {
-      fmsQuery.status = "Completed";
-    }
-  }
-
-  // =========================
-  // 📊 DIRECT STATUS FILTER
-  // =========================
-  if (taskCategory !== "upcoming" && status && status !== "all") {
-    fmsQuery.status = status;
-  }
-
-  const [fmsTasks, fmsTotal] = await Promise.all([
-    isFmsEnabled
-      ? FmsInstanceTask.find(fmsQuery)
-          .populate("assignedTo", "name email department assignShift")
-          .populate("assignedBy", "name email")
-          .populate("updatedBy", "name email") // use as assignedBy fallback
-          .populate("departmentOfAssignToUser", "name")
-          .sort({ createdAt: -1 })
-          .lean()
-      : Promise.resolve([]),
-
-    isFmsEnabled
-      ? FmsInstanceTask.countDocuments(fmsQuery)
-      : Promise.resolve(0),
-  ]);
-  const mappedFmsTasks = isFmsEnabled
-    ? fmsTasks.map((task) => ({
-        ...task,
-        _id: task._id,
-        TaskId: task.taskId,
-
-        title: task.description,
-        description: task.description,
-
-        startDate: task.plannedStartDate,
-        dueDate: task.plannedDueDate,
-
-        status: task.status,
-
-        assignedTo: task.assignedTo,
-        assignedBy: task.assignedBy || null,
-
-        departmentOfAssignToUser: task.departmentOfAssignToUser,
-
-        taskType: "FmsInstanceTask",
-
-        isVisible: task.isVisible,
-
-        checklist: task.checklist || [],
-
-        createdAt: task.createdAt,
-      }))
-    : [];
   const shouldShowFutureRecurring =
     taskCategory === "upcoming" && (!taskType || taskType === "RecurringTask");
 
   const recurringResponse =
     shouldShowFutureRecurring && isDoThisEnabled ? finalVirtualRecurring : [];
 
-  let allTasks = [...tasks, ...recurringResponse, ...mappedFmsTasks];
+  // ✅ NO FMS TASKS — Exact match with filterTasks
+  const allTasks = [...tasks, ...recurringResponse];
 
   res.json({
     success: true,
@@ -2447,8 +3131,13 @@ export const exportMYTasks = handleAsync(async (req, res) => {
 export const exportMYFMSTasks = handleAsync(async (req, res) => {
   const {
     userId,
+    role: rawRole,
+    isSuper = false,
     search,
     filters = {},
+    columnFilters = [],
+    sortBy,
+    sortOrder = "desc",
     creatorOrAssignorId,
     departmentId,
     createdBy,
@@ -2457,11 +3146,22 @@ export const exportMYFMSTasks = handleAsync(async (req, res) => {
     endDate,
   } = req.body;
 
-  const { stat, taskCategory, status, taskType } = filters;
+  const normalizedRole = rawRole ? rawRole.trim().toLowerCase() : "";
+  const isSuperAdmin =
+    Boolean(isSuper) ||
+    normalizedRole === "super" ||
+    normalizedRole === "super admin" ||
+    normalizedRole === "superadmin";
 
-  const todayStart = startOfDay(new Date());
-  const todayEnd = endOfDay(new Date());
+  const { stat, taskCategory, status } = filters;
 
+  const now = new Date();
+  const todayStart = startOfDay(now);
+  const todayEnd = endOfDay(now);
+
+  // =========================
+  // MODULE ENABLE CHECK
+  // =========================
   const moduleSettings = await ModuleSetting.find({
     moduleKey: { $in: ["FMS_ENGINE", "DO_THIS2"] },
   }).lean();
@@ -2472,51 +3172,173 @@ export const exportMYFMSTasks = handleAsync(async (req, res) => {
   };
 
   const isFmsEnabled = isModuleEnabled("FMS_ENGINE");
-  const isDoThisEnabled = isModuleEnabled("DO_THIS2");
 
-  const fmsQuery = { isVisible: { $ne: false } };
+  // =========================
+  // FMS BASE QUERY (Exact match with filterFMSTasks)
+  // =========================
+  const fmsQuery = {
+    isTerminated: { $ne: true },
+    isVisible: { $ne: false },
+    status: { $nin: ["Terminated"] },
+  };
+  const andConditions = [];
 
-  if (creatorOrAssignorId) {
-    fmsQuery.$or = [
-      { updatedBy: creatorOrAssignorId },
-      { assignedTo: creatorOrAssignorId },
-    ];
-  } else if (departmentId) {
-    const usersInDept = await User.find({ department: departmentId }).select(
-      "_id",
-    );
-    fmsQuery.assignedTo = { $in: usersInDept.map((u) => u._id) };
-  } else if (userId) {
-    fmsQuery.assignedTo = userId;
+  // 🟢 SUPER ADMIN CHECK: Bypass userId / departmentId restrictions
+  if (!isSuperAdmin) {
+    if (creatorOrAssignorId) {
+      andConditions.push({
+        $or: [
+          { updatedBy: creatorOrAssignorId },
+          { assignedTo: creatorOrAssignorId },
+        ],
+      });
+    } else if (departmentId && mongoose.Types.ObjectId.isValid(departmentId)) {
+      const usersInDept = await User.find({ department: departmentId }).select(
+        "_id",
+      );
+      const userIds = usersInDept.map((u) => u._id);
+
+      if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+        if (userIds.some((id) => id.equals(userId))) {
+          andConditions.push({ assignedTo: userId });
+        } else {
+          return res.status(200).json({
+            success: true,
+            total: 0,
+            dynamicHeaders: [],
+            data: [],
+          });
+        }
+      } else {
+        andConditions.push({ assignedTo: { $in: userIds } });
+      }
+    } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+      andConditions.push({ assignedTo: userId });
+    }
+
+    if (createdBy) andConditions.push({ updatedBy: createdBy });
+    if (assignedBy) andConditions.push({ assignedBy });
   }
-  if (createdBy) fmsQuery.updatedBy = createdBy;
 
-  if (search) {
-    fmsQuery.$or = [
-      { description: { $regex: search, $options: "i" } },
-      { taskId: search },
-    ];
+  // 🔍 GLOBAL SEARCH (Mapped to FMS fields)
+  if (search && search.trim()) {
+    const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    andConditions.push({
+      $or: [
+        { description: { $regex: escaped, $options: "i" } },
+        { taskId: { $regex: escaped, $options: "i" } },
+      ],
+    });
   }
 
-  if (status && status !== "all") fmsQuery.status = status;
+  // 🎯 UNIVERSAL COLUMN FILTERS (Standard + Dynamic submissionData fields)
+  if (Array.isArray(columnFilters) && columnFilters.length > 0) {
+    for (const cf of columnFilters) {
+      const { key, operator, value, type } = cf || {};
+      if (!key || value === undefined || value === null || value === "")
+        continue;
 
+      const escapedVal = String(value)
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      const fmsKey =
+        key === "TaskId"
+          ? "taskId"
+          : key === "title"
+            ? "description"
+            : key === "startDate"
+              ? "plannedStartDate"
+              : key === "dueDate"
+                ? "plannedDueDate"
+                : key;
+
+      if (fmsKey === "assignedBy" || fmsKey === "assignedTo") {
+        if (mongoose.Types.ObjectId.isValid(value)) {
+          andConditions.push({ [fmsKey]: value });
+        } else {
+          const matchedUsers = await User.find({
+            name: { $regex: escapedVal, $options: "i" },
+          })
+            .select("_id")
+            .lean();
+          andConditions.push({
+            [fmsKey]: { $in: matchedUsers.map((u) => u._id) },
+          });
+        }
+      } else if (
+        fmsKey === "plannedStartDate" ||
+        fmsKey === "plannedDueDate" ||
+        type === "date"
+      ) {
+        const parsed = parseISO(String(value));
+        if (!Number.isNaN(parsed.getTime())) {
+          if (operator === "before") {
+            andConditions.push({ [fmsKey]: { $lt: startOfDay(parsed) } });
+          } else if (operator === "after") {
+            andConditions.push({ [fmsKey]: { $gt: endOfDay(parsed) } });
+          } else {
+            andConditions.push({
+              [fmsKey]: { $gte: startOfDay(parsed), $lte: endOfDay(parsed) },
+            });
+          }
+        }
+      } else if (fmsKey === "type") {
+        if (value === "Delegation" || value === "Recurring") {
+          andConditions.push({ _id: null });
+        }
+      } else {
+        if (operator === "equals") {
+          andConditions.push({
+            [fmsKey]: { $regex: new RegExp(`^${escapedVal}$`, "i") },
+          });
+        } else if (operator === "notEquals") {
+          andConditions.push({
+            [fmsKey]: { $not: new RegExp(`^${escapedVal}$`, "i") },
+          });
+        } else if (operator === "startsWith") {
+          andConditions.push({
+            [fmsKey]: { $regex: new RegExp(`^${escapedVal}`, "i") },
+          });
+        } else {
+          andConditions.push({
+            [fmsKey]: { $regex: escapedVal, $options: "i" },
+          });
+        }
+      }
+    }
+  }
+
+  // 📅 DATE RANGE
   if (startDate || endDate) {
     const dateFilter = {};
     if (startDate) dateFilter.$gte = startOfDay(parseISO(startDate));
     if (endDate) dateFilter.$lte = endOfDay(parseISO(endDate));
-    fmsQuery.$or = [
-      { plannedStartDate: dateFilter },
-      { plannedDueDate: dateFilter },
-    ];
+    andConditions.push({
+      $or: [
+        { plannedStartDate: dateFilter },
+        { plannedDueDate: dateFilter },
+      ],
+    });
   }
 
+  // 📊 STATUS / STAT FILTER
   if (stat === "overdue") {
-    fmsQuery.plannedDueDate = { $lt: todayStart };
-    fmsQuery.status = { $nin: ["Completed", "Stopped"] };
+    andConditions.push({
+      $or: [
+        { status: "Overdue" },
+        {
+          plannedDueDate: { $lt: now },
+          status: { $nin: ["Completed", "Stopped", "Not Done", "Terminated"] },
+        },
+      ],
+    });
   }
 
   if (stat === "dueToday") {
-    fmsQuery.plannedDueDate = { $gte: todayStart, $lte: todayEnd };
+    andConditions.push({
+      plannedDueDate: { $gte: todayStart, $lte: todayEnd },
+    });
   }
 
   if (stat === "completed") {
@@ -2527,13 +3349,16 @@ export const exportMYFMSTasks = handleAsync(async (req, res) => {
     fmsQuery.status = "Pending";
   }
 
+  // 📌 TAB CATEGORY
   if (!stat) {
     if (taskCategory === "today_backlog") {
       const start = startOfDay(new Date());
       const end = endOfDay(new Date());
 
       fmsQuery.status = { $in: ["Pending", "Delayed", "Overdue"] };
-      fmsQuery.plannedStartDate = { $gte: start, $lte: end };
+      andConditions.push({
+        plannedStartDate: { $gte: start, $lte: end },
+      });
     }
 
     if (taskCategory === "upcoming") {
@@ -2545,63 +3370,155 @@ export const exportMYFMSTasks = handleAsync(async (req, res) => {
     }
   }
 
+  // DIRECT STATUS FILTER OVERRIDE
   if (taskCategory !== "upcoming" && status && status !== "all") {
     fmsQuery.status = status;
   }
 
-  const [fmsTasks, fmsTotal] = await Promise.all([
-    isFmsEnabled
-      ? FmsInstanceTask.find(fmsQuery)
-          .populate("assignedTo", "name email department assignShift")
-          .populate("assignedBy", "name email")
-          .populate("updatedBy", "name email") // use as assignedBy fallback
-          .populate("departmentOfAssignToUser", "name")
-          .sort({ createdAt: -1 })
-          .lean()
-      : Promise.resolve([]),
+  if (andConditions.length > 0) {
+    fmsQuery.$and = andConditions;
+  }
 
-    isFmsEnabled
-      ? FmsInstanceTask.countDocuments(fmsQuery)
-      : Promise.resolve(0),
-  ]);
-  const mappedFmsTasks = isFmsEnabled
-    ? fmsTasks.map((task) => ({
-        ...task,
-        _id: task._id,
-        TaskId: task.taskId,
+  // 🔃 BACKEND SORTING CONFIG (Mapped to FMS schema fields)
+  const ALLOWED_FMS_SORT_FIELDS = {
+    TaskId: "taskId",
+    title: "description",
+    startDate: "plannedStartDate",
+    dueDate: "plannedDueDate",
+    frequency: "frequency",
+    status: "status",
+    createdAt: "createdAt",
+  };
+  const sortField = ALLOWED_FMS_SORT_FIELDS[sortBy] || "createdAt";
+  const sortDir = sortOrder === "asc" ? 1 : -1;
 
-        title: task.description,
-        description: task.description,
-
-        startDate: task.plannedStartDate,
-        dueDate: task.plannedDueDate,
-
-        status: task.status,
-
-        assignedTo: task.assignedTo,
-        assignedBy: task.assignedBy || null,
-
-        departmentOfAssignToUser: task.departmentOfAssignToUser,
-
-        taskType: "FmsInstanceTask",
-
-        isVisible: task.isVisible,
-
-        checklist: task.checklist || [],
-
-        createdAt: task.createdAt,
-      }))
+  const fmsTasks = isFmsEnabled
+    ? await FmsInstanceTask.find(fmsQuery)
+        .populate("assignedTo", "name email department assignShift")
+        .populate("assignedBy", "name email")
+        .populate("updatedBy", "name email")
+        .populate("departmentOfAssignToUser", "name")
+        .sort({ [sortField]: sortDir })
+        .lean()
     : [];
-  let allTasks = [...mappedFmsTasks];
 
-  const totalTasks = allTasks.length;
+  // 🟢 Collect all unique dynamic form headers (excluding CSV parent object)
+  const dynamicHeadersSet = new Set();
+  if (isFmsEnabled && Array.isArray(fmsTasks)) {
+    fmsTasks.forEach((task) => {
+      if (task.submissionData && typeof task.submissionData === "object") {
+        Object.values(task.submissionData).forEach((field) => {
+          if (
+            field &&
+            field.isTableColumn === true &&
+            field.label &&
+            field.fieldType !== "csv" &&
+            !field.label.toLowerCase().includes("csv")
+          ) {
+            dynamicHeadersSet.add(field.label);
+          }
+        });
+      }
+      if (task.formData && typeof task.formData === "object") {
+        Object.keys(task.formData).forEach((key) => {
+          if (key && !key.toLowerCase().includes("csv")) {
+            dynamicHeadersSet.add(key);
+          }
+        });
+      }
+    });
+  }
+  const dynamicHeaders = Array.from(dynamicHeadersSet);
 
-  const finalData = [...allTasks];
+  // Helper to extract clean dynamic form values per task
+  const extractDynamicFormFields = (task) => {
+    const dynamicFields = {};
+
+    dynamicHeaders.forEach((headerLabel) => {
+      let rawVal = undefined;
+      let fieldType = null;
+
+      if (task.submissionData && typeof task.submissionData === "object") {
+        const matchedField = Object.values(task.submissionData).find(
+          (f) =>
+            f &&
+            f.isTableColumn === true &&
+            f.fieldType !== "csv" &&
+            f.label === headerLabel,
+        );
+        if (matchedField) {
+          rawVal = matchedField.value;
+          fieldType = matchedField.fieldType;
+        }
+      }
+
+      if (
+        rawVal === undefined &&
+        task.formData &&
+        typeof task.formData === "object"
+      ) {
+        rawVal = task.formData[headerLabel];
+      }
+
+      if (rawVal === undefined || rawVal === null || rawVal === "") {
+        dynamicFields[headerLabel] = "-";
+      } else if (fieldType === "date") {
+        const d = new Date(rawVal);
+        dynamicFields[headerLabel] = Number.isNaN(d.getTime())
+          ? String(rawVal)
+          : d.toLocaleDateString("en-IN");
+      } else if (Array.isArray(rawVal)) {
+        dynamicFields[headerLabel] =
+          rawVal.length > 0
+            ? rawVal
+                .map((v) =>
+                  typeof v === "object"
+                    ? v.url || v.name || JSON.stringify(v)
+                    : v,
+                )
+                .join(", ")
+            : "-";
+      } else if (typeof rawVal === "object") {
+        dynamicFields[headerLabel] = JSON.stringify(rawVal);
+      } else {
+        dynamicFields[headerLabel] = String(rawVal);
+      }
+    });
+
+    return dynamicFields;
+  };
+
+  const mappedFmsTasks = isFmsEnabled
+    ? fmsTasks.map((task) => {
+        const dynamicFormValues = extractDynamicFormFields(task);
+
+        return {
+          ...task,
+          _id: task._id,
+          TaskId: task.taskId,
+          title: task.description,
+          description: task.description,
+          startDate: task.plannedStartDate,
+          dueDate: task.plannedDueDate,
+          status: task.status,
+          assignedTo: task.assignedTo,
+          assignedBy: task.assignedBy || task.updatedBy || null,
+          departmentOfAssignToUser: task.departmentOfAssignToUser,
+          taskType: "FmsInstanceTask",
+          isVisible: task.isVisible,
+          checklist: task.checklist || [],
+          dynamicFormValues,
+          ...dynamicFormValues,
+          createdAt: task.createdAt,
+        };
+      })
+    : [];
 
   res.json({
     success: true,
-    total: finalData.length,
-    data: finalData,
+    total: mappedFmsTasks.length,
+    dynamicHeaders,
+    data: mappedFmsTasks,
   });
 });
 
