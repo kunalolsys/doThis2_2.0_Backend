@@ -6,7 +6,10 @@ import FmsTask from "../models/FmsTask.js";
 import User from "../models/User.js";
 import { handleAsync } from "../utils/handleAsync.js";
 import AppError from "../utils/AppError.js";
-import fmsDateCalculator, { calculateCalendarDurationWithShiftSnap, parseFrequencyToHours } from "../utils/fmsDateCalculator.js";
+import fmsDateCalculator, {
+  calculateCalendarDurationWithShiftSnap,
+  parseFrequencyToHours,
+} from "../utils/fmsDateCalculator.js";
 import {
   addWorkingDaysHoliday,
   isHoliday,
@@ -50,7 +53,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
   const taskCount = await FmsTask.countDocuments({ fmsTemplateId: templateId });
   if (taskCount === 0) {
     return next(
-      new AppError("Cannot launch FMS: No tasks found in this template", 400)
+      new AppError("Cannot launch FMS: No tasks found in this template", 400),
     );
   }
 
@@ -81,7 +84,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
     launchDateValidation > parsedEndDateValidation
   ) {
     return next(
-      new AppError("Launch date cannot be greater than end date", 400)
+      new AppError("Launch date cannot be greater than end date", 400),
     );
   }
 
@@ -91,7 +94,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
   const counter = await Counter.findOneAndUpdate(
     { _id: "fms_instance" },
     { $inc: { seq: 1 } },
-    { upsert: true, new: true }
+    { upsert: true, new: true },
   );
 
   const sequence = String(counter.seq).padStart(5, "0");
@@ -114,7 +117,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
 
   // Fetch Template Tasks in sequential order
   const templateTasks = await FmsTask.find({ fmsTemplateId: templateId }).sort(
-    "taskId"
+    "taskId",
   );
   const instanceTasks = [];
 
@@ -132,12 +135,12 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
     const prevTasks = instanceTasks.slice(0, i);
 
     console.log(
-      `${i + 1}. ${tmplTask.taskId}: ${tmplTask.frequency} x=${tmplTask.xValue} dep=${tmplTask.dependentOn}`
+      `${i + 1}. ${tmplTask.taskId}: ${tmplTask.frequency} x=${tmplTask.xValue} dep=${tmplTask.dependentOn}`,
     );
 
     // Fetch assigned Doer
     const doer = await User.findById(tmplTask.assignedTo).populate(
-      "assignShift"
+      "assignShift",
     );
 
     if (!doer || !doer.assignShift) {
@@ -164,7 +167,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
 
     if (tmplTask.isDependent && isRecurringParent) {
       console.log(
-        `⏭️ Skipping ${tmplTask.taskId} because parent ${parentTemplate.taskId} is recurring`
+        `⏭️ Skipping ${tmplTask.taskId} because parent ${parentTemplate.taskId} is recurring`,
       );
       continue;
     }
@@ -177,7 +180,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
       const isWorking = await isWorkingDay(
         taskStartDate,
         doer.assignShift,
-        taskDeptContext
+        taskDeptContext,
       );
       const isHoli = await isHoliday(taskStartDate, taskDeptContext);
       const shiftEnd = snapToShiftTime(taskStartDate, doer.assignShift, false);
@@ -192,19 +195,19 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
           nextDay,
           doer.assignShift._id,
           {},
-          taskDeptContext
+          taskDeptContext,
         );
 
         taskStartDate = snapToShiftTime(
           nextWorkingShift,
           doer.assignShift,
-          true
+          true,
         );
       }
 
       const freqParsed = parseFrequencyToHours(
         tmplTask.frequency,
-        tmplTask.xValue
+        tmplTask.xValue,
       );
 
       let dueDate;
@@ -215,14 +218,14 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
           doer.assignShift._id,
           false,
           {},
-          taskDeptContext
+          taskDeptContext,
         );
       } else {
         dueDate = await calculateCalendarDurationWithShiftSnap(
           taskStartDate,
           freqParsed,
           doer.assignShift._id,
-          taskDeptContext
+          taskDeptContext,
         );
       }
 
@@ -237,7 +240,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
         launchDate,
         doer.assignShift._id,
         {},
-        taskDeptContext
+        taskDeptContext,
       );
 
       const dueDate = snapToShiftTime(shiftStart, doer.assignShift, false);
@@ -251,7 +254,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
         launchDate,
         doer.assignShift._id,
         {},
-        taskDeptContext
+        taskDeptContext,
       );
 
       let dueDate = parsedEndDate;
@@ -272,7 +275,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
       const isWorking = await isWorkingDay(
         taskStartDate,
         doer.assignShift,
-        taskDeptContext
+        taskDeptContext,
       );
       const isHoli = await isHoliday(taskStartDate, taskDeptContext);
       const shiftEnd = snapToShiftTime(taskStartDate, doer.assignShift, false);
@@ -287,19 +290,19 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
           nextDay,
           doer.assignShift._id,
           {},
-          taskDeptContext
+          taskDeptContext,
         );
 
         taskStartDate = snapToShiftTime(
           nextWorkingShift,
           doer.assignShift,
-          true
+          true,
         );
       }
 
       const freqParsed = parseFrequencyToHours(
         tmplTask.frequency,
-        tmplTask.xValue
+        tmplTask.xValue,
       );
 
       let dueDate;
@@ -310,14 +313,14 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
           doer.assignShift._id,
           false,
           {},
-          taskDeptContext
+          taskDeptContext,
         );
       } else {
         dueDate = await calculateCalendarDurationWithShiftSnap(
           taskStartDate,
           freqParsed,
           doer.assignShift._id,
-          taskDeptContext
+          taskDeptContext,
         );
       }
 
@@ -330,7 +333,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
     else if (!tmplTask.isDependent && freq.startsWith("event")) {
       if (!parsedEndDate) {
         throw new Error(
-          `Event based task "${tmplTask.taskId}" requires FMS End Date`
+          `Event based task "${tmplTask.taskId}" requires FMS End Date`,
         );
       }
 
@@ -339,7 +342,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
       const isWorking = await isWorkingDay(
         taskStartDate,
         doer.assignShift,
-        taskDeptContext
+        taskDeptContext,
       );
       const isHoli = await isHoliday(taskStartDate, taskDeptContext);
       const shiftEnd = snapToShiftTime(taskStartDate, doer.assignShift, false);
@@ -354,19 +357,19 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
           nextDay,
           doer.assignShift._id,
           {},
-          taskDeptContext
+          taskDeptContext,
         );
 
         taskStartDate = snapToShiftTime(
           nextWorkingShift,
           doer.assignShift,
-          true
+          true,
         );
       }
 
       const freqParsed = parseFrequencyToHours(
         tmplTask.frequency,
-        tmplTask.xValue
+        tmplTask.xValue,
       );
 
       let dueDate;
@@ -377,14 +380,14 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
           doer.assignShift._id,
           false,
           {},
-          taskDeptContext
+          taskDeptContext,
         );
       } else {
         dueDate = await calculateCalendarDurationWithShiftSnap(
           parsedEndDate,
           freqParsed,
           doer.assignShift._id,
-          taskDeptContext
+          taskDeptContext,
         );
       }
 
@@ -399,9 +402,9 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
       tmplTask.dependentOn &&
       tmplTask.startTimeSetting === "planned-to-planned"
     ) {
-      const parentTask = prevTasks.find(
-        (t) => t.taskId === tmplTask.dependentOn
-      ) || templateTasks.find((t) => t.taskId === tmplTask.dependentOn);
+      const parentTask =
+        prevTasks.find((t) => t.taskId === tmplTask.dependentOn) ||
+        templateTasks.find((t) => t.taskId === tmplTask.dependentOn);
 
       let taskStartDate = parentTask?.plannedDueDate
         ? new Date(parentTask.plannedDueDate)
@@ -410,7 +413,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
       const isParentWorkingDay = await isWorkingDay(
         taskStartDate,
         doer.assignShift,
-        taskDeptContext
+        taskDeptContext,
       );
       const isParentHoli = await isHoliday(taskStartDate, taskDeptContext);
       const shiftEnd = snapToShiftTime(taskStartDate, doer.assignShift, false);
@@ -425,19 +428,19 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
           nextDay,
           doer.assignShift._id,
           {},
-          taskDeptContext
+          taskDeptContext,
         );
 
         taskStartDate = snapToShiftTime(
           nextWorkingShift,
           doer.assignShift,
-          true
+          true,
         );
       }
 
       const freqParsed = parseFrequencyToHours(
         tmplTask.frequency,
-        tmplTask.xValue
+        tmplTask.xValue,
       );
 
       let dueDate;
@@ -448,14 +451,14 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
           doer.assignShift._id,
           false,
           {},
-          taskDeptContext
+          taskDeptContext,
         );
       } else {
         dueDate = await calculateCalendarDurationWithShiftSnap(
           taskStartDate,
           freqParsed,
           doer.assignShift._id,
-          taskDeptContext
+          taskDeptContext,
         );
       }
 
@@ -486,7 +489,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
           plannedDueDate: t.plannedDueDate,
           plannedStartDate: t.plannedStartDate,
         })),
-        taskDeptContext
+        taskDeptContext,
       );
     }
 
@@ -567,7 +570,7 @@ export const launchFmsInstance = handleAsync(async (req, res, next) => {
     instanceTasks.push(instanceTask);
 
     console.log(
-      `✅ ${instanceTask.taskId} -> start=${instanceTask.plannedStartDate} due=${instanceTask.plannedDueDate} [DecisionStep: ${isDecisionStep}]`
+      `✅ ${instanceTask.taskId} -> start=${instanceTask.plannedStartDate} due=${instanceTask.plannedDueDate} [DecisionStep: ${isDecisionStep}]`,
     );
   }
 
@@ -744,7 +747,9 @@ export const completeInstanceTask = handleAsync(async (req, res, next) => {
 
       if (!children.length || !assignedParentUser) return;
 
-      const childUserIds = [...new Set(children.map((c) => c.assignedTo).filter(Boolean))];
+      const childUserIds = [
+        ...new Set(children.map((c) => c.assignedTo).filter(Boolean)),
+      ];
       const childUsers = await User.find({ _id: { $in: childUserIds } })
         .populate("assignShift")
         .lean();
@@ -783,19 +788,22 @@ export const completeInstanceTask = handleAsync(async (req, res, next) => {
               nextDay,
               shift._id,
               {},
-              taskDeptContext
+              taskDeptContext,
             );
 
             startDate = snapToShiftTime(nextWorkingShift, shift, true);
           }
 
-          const freqParsed = parseFrequencyToHours(child.frequency, child.xValue);
+          const freqParsed = parseFrequencyToHours(
+            child.frequency,
+            child.xValue,
+          );
 
           const dueDate = await calculateCalendarDurationWithShiftSnap(
             startDate,
             freqParsed,
             shift._id,
-            taskDeptContext
+            taskDeptContext,
           );
 
           const newStatus = calculateTaskStatus(startDate, dueDate);
@@ -815,7 +823,10 @@ export const completeInstanceTask = handleAsync(async (req, res, next) => {
             },
           });
         } catch (err) {
-          console.error(`❌ Background processing failed for ${child.taskId}:`, err);
+          console.error(
+            `❌ Background processing failed for ${child.taskId}:`,
+            err,
+          );
         }
       }
 
@@ -1197,27 +1208,72 @@ export const getFmsInstances = handleAsync(async (req, res) => {
 
 //**GET FMS COUNTS FOR DASHBOARD */
 export const getFmsInstancesCount = handleAsync(async (req, res) => {
-  const rawUserId = req.user?._id || req.query.userId || req.body?.userId;
+  const rawUserId =
+    req.user?._id || req.user?.id || req.query?.userId || req.body?.userId;
+
   const userId =
-    rawUserId && mongoose.Types.ObjectId.isValid(rawUserId)
+    rawUserId && mongoose.Types.ObjectId.isValid(String(rawUserId))
       ? new mongoose.Types.ObjectId(String(rawUserId))
       : null;
 
-  const rawRole = req.user?.role?.name || req.query.role || req.body?.role || "";
-  const normalizedRole = rawRole.toLowerCase().replace(/\s+/g, "");
+  let rawRole =
+    (typeof req.user?.role === "object" ? req.user?.role?.name : "") ||
+    req.query?.role ||
+    req.body?.role ||
+    "";
 
-  const isSuper = rawRole === "Super" || normalizedRole === "super";
-  const isAdminRole = rawRole === "Admin" || normalizedRole === "admin";
+  let isSuper = req.user?.isSuper === true;
+
+  if (!rawRole && userId) {
+    const dbUser = await User.findById(userId)
+      .select("role isSuper")
+      .populate("role", "name")
+      .lean();
+
+    rawRole = dbUser?.role?.name || "";
+    isSuper = isSuper || dbUser?.isSuper === true;
+  } else if (
+    !rawRole &&
+    typeof req.user?.role === "string" &&
+    !mongoose.Types.ObjectId.isValid(req.user.role)
+  ) {
+    rawRole = req.user.role;
+  }
+
+  const normalizedRole = String(rawRole).toLowerCase().replace(/\s+/g, "");
+
   const isFullAccess =
     isSuper ||
-    isAdminRole ||
+    normalizedRole === "super" ||
+    normalizedRole === "admin" ||
     normalizedRole === "owner" ||
     normalizedRole === "pc";
 
-  // Removed triggerType: { $ne: "FORM_SUBMISSION" } because your instances have triggerType: "FORM_SUBMISSION"
-  const matchStage = {};
+  // Match getFmsInstances base filter (`isTerminated: false`)
+  const matchStage = { isTerminated: false };
 
-  if (!isFullAccess && userId) {
+  if (typeof req.query?.isTerminated !== "undefined") {
+    matchStage.isTerminated =
+      req.query.isTerminated === "true" || req.query.isTerminated === "1";
+  }
+
+  if (!isFullAccess) {
+    if (!userId) {
+      return res.json({
+        success: true,
+        data: {
+          upcoming: 0,
+          ongoing: 0,
+          completed: 0,
+          onhold: 0,
+          stopped: 0,
+          total: 0,
+        },
+      });
+    }
+
+    let targetUserIds = [userId];
+
     if (normalizedRole === "sr.manager" || normalizedRole === "srmanager") {
       const managerIds = await User.find({
         reportingManager: userId,
@@ -1225,33 +1281,36 @@ export const getFmsInstancesCount = handleAsync(async (req, res) => {
       const memberIds = await User.find({
         reportingManager: { $in: managerIds },
       }).distinct("_id");
-      const allIds = [userId, ...managerIds, ...memberIds];
-
-      matchStage.$or = [
-        { createdBy: { $in: allIds } },
-        { srManager: { $in: allIds } },
-        { manager: { $in: allIds } },
-        { "steps.assignedTo": { $in: allIds } },
-      ];
+      targetUserIds = [userId, ...managerIds, ...memberIds];
     } else if (normalizedRole === "manager") {
       const memberIds = await User.find({
         reportingManager: userId,
       }).distinct("_id");
-      const allIds = [userId, ...memberIds];
-
-      matchStage.$or = [
-        { createdBy: { $in: allIds } },
-        { manager: { $in: allIds } },
-        { "steps.assignedTo": { $in: allIds } },
-      ];
-    } else {
-      matchStage.$or = [
-        { createdBy: userId },
-        { manager: userId },
-        { srManager: userId },
-        { "steps.assignedTo": userId },
-      ];
+      targetUserIds = [userId, ...memberIds];
     }
+
+    const TaskModel =
+      mongoose.models.FmsInstanceTask ||
+      mongoose.models.FmsTask ||
+      mongoose.models.Task;
+
+    let assignedInstanceIds = [];
+    if (TaskModel) {
+      assignedInstanceIds = await TaskModel.find({
+        assignedTo: { $in: targetUserIds },
+        fmsInstanceId: { $ne: null },
+      }).distinct("fmsInstanceId");
+    }
+
+    matchStage.$or = [
+      ...(assignedInstanceIds.length > 0
+        ? [{ _id: { $in: assignedInstanceIds } }]
+        : []),
+      { createdBy: { $in: targetUserIds } },
+      { srManager: { $in: targetUserIds } },
+      { manager: { $in: targetUserIds } },
+      { "steps.assignedTo": { $in: targetUserIds } },
+    ];
   }
 
   const result = await FmsInstance.aggregate([
@@ -1274,15 +1333,18 @@ export const getFmsInstancesCount = handleAsync(async (req, res) => {
   };
 
   result.forEach((item) => {
-    const status = String(item._id || "").toLowerCase();
+    const status = String(item._id || "")
+      .toLowerCase()
+      .replace(/\s+/g, "");
 
     if (status === "upcoming") counts.upcoming += item.count;
-    if (["ongoing", "inprocess", "in_process"].includes(status))
+    else if (["ongoing", "inprocess", "in_process"].includes(status))
       counts.ongoing += item.count;
-    if (["completed", "cancelled"].includes(status))
+    else if (["completed", "cancelled"].includes(status))
       counts.completed += item.count;
-    if (["onhold", "on_hold"].includes(status)) counts.onhold += item.count;
-    if (status === "stopped") counts.stopped += item.count;
+    else if (["onhold", "on_hold"].includes(status))
+      counts.onhold += item.count;
+    else if (status === "stopped") counts.stopped += item.count;
 
     counts.total += item.count;
   });
