@@ -1197,9 +1197,54 @@ export const getFmsInstances = handleAsync(async (req, res) => {
 
 //**GET FMS COUNTS FOR DASHBOARD */
 export const getFmsInstancesCount = handleAsync(async (req, res) => {
+  const userId = req.user?._id || req.query.userId || req.body?.userId;
+  const rawRole = req.user?.role?.name || req.query.role || req.body?.role || "";
+  const normalizedRole = rawRole.toLowerCase().replace(/\s+/g, "");
+
+  const isSuper = rawRole === "Super" || normalizedRole === "super";
+  const isAdminRole = rawRole === "Admin" || normalizedRole === "admin";
+  const isFullAccess =
+    isSuper ||
+    isAdminRole ||
+    normalizedRole === "owner" ||
+    normalizedRole === "pc";
+
   const matchStage = {
     triggerType: { $ne: "FORM_SUBMISSION" },
   };
+
+  if (!isFullAccess && userId) {
+    if (normalizedRole === "sr.manager" || normalizedRole === "srmanager") {
+      const managerIds = await User.find({
+        reportingManager: userId,
+      }).distinct("_id");
+      const memberIds = await User.find({
+        reportingManager: { $in: managerIds },
+      }).distinct("_id");
+      const allIds = [userId, ...managerIds, ...memberIds];
+
+      matchStage.$or = [
+        { createdBy: { $in: allIds } },
+        { "steps.assignedTo": { $in: allIds } },
+      ];
+    } else if (normalizedRole === "manager") {
+      const memberIds = await User.find({
+        reportingManager: userId,
+      }).distinct("_id");
+      const allIds = [userId, ...memberIds];
+
+      matchStage.$or = [
+        { createdBy: { $in: allIds } },
+        { "steps.assignedTo": { $in: allIds } },
+      ];
+    } else {
+      matchStage.$or = [
+        { createdBy: userId },
+        { "steps.assignedTo": userId },
+      ];
+    }
+  }
+
   const result = await FmsInstance.aggregate([
     { $match: matchStage },
 

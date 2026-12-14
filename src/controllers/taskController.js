@@ -844,6 +844,14 @@ export const getAllTasksWithStats = async (req, res) => {
   try {
     const { filterType, userId, role: rawRole } = req.body;
     const role = rawRole ? rawRole.toLowerCase().replace(/\s+/g, "") : "";
+    const isSuperRole = role === "super" || role === "superadmin";
+    const isFullAccess = [
+      "admin",
+      "owner",
+      "pc",
+      "super",
+      "superadmin",
+    ].includes(role);
 
     const now = new Date();
     let dateFilter = {};
@@ -871,8 +879,8 @@ export const getAllTasksWithStats = async (req, res) => {
     // ==========================================
     const andConditions = [];
 
-    if (role === "admin" || role === "owner" || role === "pc") {
-      // Full access → No restrictions
+    if (isFullAccess) {
+      // Full access (Admin, Owner, PC, Super, Super Admin) → No restrictions
     } else if (role === "sr.manager" || role === "srmanager") {
       const srManagerId = userId;
       const managerIds = await User.find({
@@ -938,15 +946,14 @@ export const getAllTasksWithStats = async (req, res) => {
     // ==========================================
     // 3. PARALLEL EXECUTION (MODULES + TASKS WITH PROJECTIONS)
     // ==========================================
-    const moduleSettingsPromise = ModuleSetting.find({
+    const moduleSettings = await ModuleSetting.find({
       moduleKey: { $in: ["FMS_ENGINE", "DO_THIS2"] },
     })
       .select("moduleKey isEnabled")
       .lean();
 
-    const [moduleSettings] = await Promise.all([moduleSettingsPromise]);
-
     const isModuleEnabled = (key) => {
+      if (isSuperRole) return true;
       const mod = moduleSettings.find((m) => m.moduleKey === key);
       return mod ? mod.isEnabled : true;
     };
@@ -3547,12 +3554,25 @@ export const exportMYFMSTasks = handleAsync(async (req, res) => {
 });
 
 export const getTaskStats = handleAsync(async (req, res) => {
-  const { userId, creatorOrAssignorId, departmentId, createdBy } = req.body;
+  const {
+    userId,
+    role: rawRole,
+    isSuper = false,
+    creatorOrAssignorId,
+    departmentId,
+    createdBy,
+  } = req.body;
+
+  const normalizedRole = rawRole ? rawRole.trim().toLowerCase() : "";
+  const isSuperAdmin =
+    Boolean(isSuper) ||
+    normalizedRole === "super" ||
+    normalizedRole === "super admin" ||
+    normalizedRole === "superadmin";
 
   const baseConditions = [];
-
-  const todayStart = startOfDay(new Date());
-  const todayEnd = endOfDay(new Date());
+  const now = new Date();
+  const todayStart = startOfDay(now);
 
   const moduleSettings = await ModuleSetting.find({
     moduleKey: { $in: ["FMS_ENGINE", "DO_THIS2"] },
@@ -3563,64 +3583,63 @@ export const getTaskStats = handleAsync(async (req, res) => {
     return mod ? mod.isEnabled : true;
   };
 
-  const isFmsEnabled = isModuleEnabled("FMS_ENGINE");
   const isDoThisEnabled = isModuleEnabled("DO_THIS2");
 
-  if (creatorOrAssignorId) {
-    baseConditions.push({
-      $or: [
-        { createdBy: creatorOrAssignorId },
-        { assignedBy: creatorOrAssignorId },
-      ],
-    });
-  } else {
-    if (departmentId && mongoose.Types.ObjectId.isValid(departmentId)) {
-      const usersInDept = await User.find({ department: departmentId }).select(
-        "_id",
-      );
-      const userIds = usersInDept.map((u) => u._id);
+  // Same Super Admin bypass as filterTasks
+  if (!isSuperAdmin) {
+    if (creatorOrAssignorId) {
+      baseConditions.push({
+        $or: [
+          { createdBy: creatorOrAssignorId },
+          { assignedBy: creatorOrAssignorId },
+        ],
+      });
+    } else {
+      if (departmentId && mongoose.Types.ObjectId.isValid(departmentId)) {
+        const usersInDept = await User.find({
+          department: departmentId,
+        }).select("_id");
+        const userIds = usersInDept.map((u) => u._id);
 
-      if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-        if (userIds.some((id) => id.equals(userId))) {
-          baseConditions.push({ assignedTo: userId });
+        if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+          if (userIds.some((id) => id.equals(userId))) {
+            baseConditions.push({ assignedTo: userId });
+          } else {
+            return res.json({
+              success: true,
+              stats: { total: 0, overdue: 0, pending: 0, completed: 0 },
+            });
+          }
         } else {
-          return res.json({
-            success: true,
-            stats: { total: 0, overdue: 0, pending: 0, completed: 0 },
-          });
+          baseConditions.push({ assignedTo: { $in: userIds } });
         }
-      } else {
-        baseConditions.push({ assignedTo: { $in: userIds } });
+      } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+        baseConditions.push({ assignedTo: userId });
       }
-    } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-      baseConditions.push({ assignedTo: userId });
-    }
 
-    if (createdBy) {
-      baseConditions.push({ createdBy });
+      if (createdBy) {
+        baseConditions.push({ createdBy });
+      }
     }
   }
 
-  const baseQuery = { isVisible: { $ne: false }, isDeleted: { $ne: true } };
+  // Exact same base query as filterTasks
+  const baseQuery = {
+    isVisible: { $ne: false },
+    isDeleted: { $ne: true },
+    taskType: { $ne: "RecurringTask" },
+  };
 
   if (baseConditions.length > 0) {
     baseQuery.$and = baseConditions;
   }
 
-  baseQuery.isVisible = true;
-
   const [total, completed, pending, overdue] = await Promise.all([
-    isDoThisEnabled
-      ? Task.countDocuments({
-          ...baseQuery,
-          taskType: { $ne: "RecurringTask" },
-        })
-      : Promise.resolve(0),
+    isDoThisEnabled ? Task.countDocuments(baseQuery) : Promise.resolve(0),
 
     isDoThisEnabled
       ? Task.countDocuments({
           ...baseQuery,
-          taskType: { $ne: "RecurringTask" },
           status: "Completed",
         })
       : Promise.resolve(0),
@@ -3628,7 +3647,6 @@ export const getTaskStats = handleAsync(async (req, res) => {
     isDoThisEnabled
       ? Task.countDocuments({
           ...baseQuery,
-          taskType: { $ne: "RecurringTask" },
           status: "Pending",
         })
       : Promise.resolve(0),
@@ -3636,63 +3654,22 @@ export const getTaskStats = handleAsync(async (req, res) => {
     isDoThisEnabled
       ? Task.countDocuments({
           ...baseQuery,
-          taskType: { $ne: "RecurringTask" },
           $and: [
             ...(baseQuery.$and || []),
             {
-              taskType: "DelegationTask",
-              dueDate: { $lt: todayStart },
-            },
-            {
-              status: { $ne: "Completed" },
+              $or: [
+                { status: "Overdue" },
+                {
+                  dueDate: { $lt: now },
+                  status: { $nin: ["Completed", "Stopped", "Not Done"] },
+                },
+                {
+                  endDate: { $lt: now },
+                  status: { $nin: ["Completed", "Stopped", "Not Done"] },
+                },
+              ],
             },
           ],
-        })
-      : Promise.resolve(0),
-  ]);
-
-  const fmsQuery = { isVisible: { $ne: false } };
-
-  if (creatorOrAssignorId) {
-    fmsQuery.$or = [
-      { updatedBy: creatorOrAssignorId },
-      { assignedTo: creatorOrAssignorId },
-    ];
-  } else if (departmentId) {
-    const usersInDept = await User.find({ department: departmentId }).select(
-      "_id",
-    );
-    fmsQuery.assignedTo = { $in: usersInDept.map((u) => u._id) };
-  } else if (userId) {
-    fmsQuery.assignedTo = userId;
-  }
-
-  if (createdBy) fmsQuery.updatedBy = createdBy;
-
-  const [fmsTotal, fmsCompleted, fmsPending, fmsOverdue] = await Promise.all([
-    isFmsEnabled
-      ? FmsInstanceTask.countDocuments(fmsQuery)
-      : Promise.resolve(0),
-
-    isFmsEnabled
-      ? FmsInstanceTask.countDocuments({
-          ...fmsQuery,
-          status: "Completed",
-        })
-      : Promise.resolve(0),
-
-    isFmsEnabled
-      ? FmsInstanceTask.countDocuments({
-          ...fmsQuery,
-          status: "Pending",
-        })
-      : Promise.resolve(0),
-
-    isFmsEnabled
-      ? FmsInstanceTask.countDocuments({
-          ...fmsQuery,
-          plannedDueDate: { $lt: todayStart },
-          status: { $nin: ["Completed", "Stopped"] },
         })
       : Promise.resolve(0),
   ]);
@@ -3700,19 +3677,33 @@ export const getTaskStats = handleAsync(async (req, res) => {
   res.json({
     success: true,
     stats: {
-      total: total,
-      completed: completed,
-      pending: pending,
-      overdue: overdue,
+      total,
+      completed,
+      pending,
+      overdue,
     },
   });
 });
 
 export const getFMSTaskStats = handleAsync(async (req, res) => {
-  const { userId, role, creatorOrAssignorId, departmentId, createdBy } =
-    req.body;
+  const {
+    userId,
+    role: rawRole,
+    isSuper = false,
+    creatorOrAssignorId,
+    departmentId,
+    createdBy,
+    assignedBy,
+  } = req.body;
 
-  const now = new Date(); // 🟢 Exact current timestamp with hours & minutes
+  const normalizedRole = rawRole ? rawRole.trim().toLowerCase() : "";
+  const isSuperAdmin =
+    Boolean(isSuper) ||
+    normalizedRole === "super" ||
+    normalizedRole === "super admin" ||
+    normalizedRole === "superadmin";
+
+  const now = new Date(); // Exact current timestamp with hours & minutes
 
   const moduleSettings = await ModuleSetting.find({
     moduleKey: { $in: ["FMS_ENGINE", "DO_THIS2"] },
@@ -3725,27 +3716,45 @@ export const getFMSTaskStats = handleAsync(async (req, res) => {
 
   const isFmsEnabled = isModuleEnabled("FMS_ENGINE");
 
+  // Exact same base query as filterFMSTasks
   const fmsQuery = {
     isTerminated: { $ne: true },
     isVisible: { $ne: false },
     status: { $nin: ["Terminated"] },
   };
 
-  if (creatorOrAssignorId) {
-    fmsQuery.$or = [
-      { updatedBy: creatorOrAssignorId },
-      { assignedTo: creatorOrAssignorId },
-    ];
-  } else if (departmentId) {
-    const usersInDept = await User.find({ department: departmentId }).select(
-      "_id",
-    );
-    fmsQuery.assignedTo = { $in: usersInDept.map((u) => u._id) };
-  } else if (userId) {
-    fmsQuery.assignedTo = userId;
-  }
+  // Bypass userId / departmentId restrictions for Super Admin (matches filterFMSTasks)
+  if (!isSuperAdmin) {
+    if (creatorOrAssignorId) {
+      fmsQuery.$or = [
+        { updatedBy: creatorOrAssignorId },
+        { assignedTo: creatorOrAssignorId },
+      ];
+    } else if (departmentId && mongoose.Types.ObjectId.isValid(departmentId)) {
+      const usersInDept = await User.find({ department: departmentId }).select(
+        "_id",
+      );
+      const userIds = usersInDept.map((u) => u._id);
 
-  if (createdBy) fmsQuery.updatedBy = createdBy;
+      if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+        if (userIds.some((id) => id.equals(userId))) {
+          fmsQuery.assignedTo = userId;
+        } else {
+          return res.json({
+            success: true,
+            stats: { total: 0, completed: 0, pending: 0, overdue: 0 },
+          });
+        }
+      } else {
+        fmsQuery.assignedTo = { $in: userIds };
+      }
+    } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+      fmsQuery.assignedTo = userId;
+    }
+
+    if (createdBy) fmsQuery.updatedBy = createdBy;
+    if (assignedBy) fmsQuery.assignedBy = assignedBy;
+  }
 
   const [fmsTotal, fmsCompleted, fmsPending, fmsOverdue] = await Promise.all([
     isFmsEnabled
@@ -3766,7 +3775,7 @@ export const getFMSTaskStats = handleAsync(async (req, res) => {
         })
       : Promise.resolve(0),
 
-    // 🟢 FIXED OVERDUE COUNT (Check status OR exact time past plannedDueDate)
+    // Exact same overdue condition as filterFMSTasks
     isFmsEnabled
       ? FmsInstanceTask.countDocuments({
           ...fmsQuery,
@@ -3774,7 +3783,9 @@ export const getFMSTaskStats = handleAsync(async (req, res) => {
             { status: "Overdue" },
             {
               plannedDueDate: { $lt: now },
-              status: { $nin: ["Completed", "Stopped", "Not Done"] },
+              status: {
+                $nin: ["Completed", "Stopped", "Not Done", "Terminated"],
+              },
             },
           ],
         })
@@ -3807,19 +3818,19 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
     selectedSrManager,
     selectedTemplate,
     taskTypeFilter = "all", // "all" | "dothis" | "fms"
+    columnFilters = [],
+    sortBy = null,
+    sortOrder = "desc",
   } = req.body;
 
   const role = rawRole ? rawRole.toLowerCase().replace(/\s+/g, "") : "";
-  // const pageNum = Number(page);
-  // const limitNum = Number(limit);
-  // const skip = (pageNum - 1) * limitNum;
   const isAllLimit = String(limit).toLowerCase() === "all";
   const pageNum = Number(page) || 1;
   const limitNum = isAllLimit ? 0 : Number(limit) || 10;
   const skip = isAllLimit ? 0 : (pageNum - 1) * limitNum;
   const { stat, taskCategory, status, taskType } = filters;
 
-  const now = new Date(); // 🟢 Exact current date & time
+  const now = new Date();
   const todayStart = startOfDay(now);
   const todayEnd = endOfDay(now);
 
@@ -3832,13 +3843,159 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
     return mod ? mod.isEnabled : true;
   };
 
+  // Check if columnFilters explicitly restrict task type or submissionData
+  let colFilterTaskType = null;
+  let hasSubmissionDataFilter = false;
+  if (Array.isArray(columnFilters)) {
+    for (const cf of columnFilters) {
+      if (
+        !cf?.key ||
+        cf.value === undefined ||
+        cf.value === null ||
+        cf.value === ""
+      )
+        continue;
+      if (cf.key === "type") colFilterTaskType = String(cf.value).trim();
+      if (String(cf.key).startsWith("submissionData."))
+        hasSubmissionDataFilter = true;
+    }
+  }
+
   const shouldFetchDoThis =
     isModuleEnabled("DO_THIS2") &&
-    (taskTypeFilter === "all" || taskTypeFilter === "dothis");
+    (taskTypeFilter === "all" || taskTypeFilter === "dothis") &&
+    colFilterTaskType !== "FMS" &&
+    !hasSubmissionDataFilter;
 
   const shouldFetchFms =
     isModuleEnabled("FMS_ENGINE") &&
-    (taskTypeFilter === "all" || taskTypeFilter === "fms");
+    (taskTypeFilter === "all" || taskTypeFilter === "fms") &&
+    colFilterTaskType !== "Delegation" &&
+    colFilterTaskType !== "Recurring";
+
+  // Helper to apply columnFilters to either DoThis (`Task`) or FMS (`FmsInstanceTask`)
+  const applyColumnFilters = async (targetConditions, isFmsModel) => {
+    if (!Array.isArray(columnFilters) || columnFilters.length === 0) return;
+
+    for (const cf of columnFilters) {
+      const { key, operator, value } = cf || {};
+      if (!key || value === undefined || value === null || value === "")
+        continue;
+
+      const rawStr = String(value).trim();
+      const escapedVal = rawStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      const mappedKey = isFmsModel
+        ? key === "TaskId"
+          ? "taskId"
+          : key === "title"
+            ? "description"
+            : key === "startDate"
+              ? "plannedStartDate"
+              : key === "dueDate"
+                ? "plannedDueDate"
+                : key
+        : key;
+
+      if (mappedKey === "assignedBy" || mappedKey === "assignedTo") {
+        if (mongoose.Types.ObjectId.isValid(rawStr)) {
+          const objId = new mongoose.Types.ObjectId(rawStr);
+          if (isFmsModel && mappedKey === "assignedBy") {
+            targetConditions.push({
+              $or: [{ assignedBy: objId }, { updatedBy: objId }],
+            });
+          } else {
+            targetConditions.push({ [mappedKey]: objId });
+          }
+        } else {
+          const matchedUsers = await User.find({
+            name: { $regex: escapedVal, $options: "i" },
+          })
+            .select("_id")
+            .lean();
+          const ids = matchedUsers.map((u) => u._id);
+          if (isFmsModel && mappedKey === "assignedBy") {
+            targetConditions.push({
+              $or: [{ assignedBy: { $in: ids } }, { updatedBy: { $in: ids } }],
+            });
+          } else {
+            targetConditions.push({ [mappedKey]: { $in: ids } });
+          }
+        }
+      } else if (
+        mappedKey === "startDate" ||
+        mappedKey === "dueDate" ||
+        mappedKey === "plannedStartDate" ||
+        mappedKey === "plannedDueDate"
+      ) {
+        const parsed = parseISO(rawStr);
+        if (!Number.isNaN(parsed.getTime())) {
+          if (operator === "before") {
+            targetConditions.push({ [mappedKey]: { $lt: startOfDay(parsed) } });
+          } else if (operator === "after") {
+            targetConditions.push({ [mappedKey]: { $gt: endOfDay(parsed) } });
+          } else {
+            targetConditions.push({
+              [mappedKey]: { $gte: startOfDay(parsed), $lte: endOfDay(parsed) },
+            });
+          }
+        }
+      } else if (mappedKey === "type") {
+        if (!isFmsModel) {
+          if (rawStr === "Delegation") {
+            targetConditions.push({ taskType: "DelegationTask" });
+          } else if (rawStr === "Recurring") {
+            targetConditions.push({ taskType: "RecurringTask" });
+          }
+        }
+      } else if (mappedKey === "status" && rawStr === "Reopened") {
+        if (!isFmsModel) {
+          targetConditions.push({ isReopen: true });
+        } else {
+          targetConditions.push({ _id: null });
+        }
+      } else {
+        const numVal = Number(rawStr);
+        const isNumeric = rawStr !== "" && !Number.isNaN(numVal);
+        const lowerVal = rawStr.toLowerCase();
+        const isBoolean = lowerVal === "true" || lowerVal === "false";
+        const boolVal = lowerVal === "true";
+
+        if (operator === "equals") {
+          const exactOr = [
+            { [mappedKey]: { $regex: new RegExp(`^${escapedVal}$`, "i") } },
+          ];
+          if (isNumeric) exactOr.push({ [mappedKey]: numVal });
+          if (isBoolean) exactOr.push({ [mappedKey]: boolVal });
+
+          targetConditions.push(
+            exactOr.length > 1 ? { $or: exactOr } : exactOr[0],
+          );
+        } else if (operator === "notEquals") {
+          targetConditions.push({
+            [mappedKey]: { $not: new RegExp(`^${escapedVal}$`, "i") },
+          });
+          if (isNumeric)
+            targetConditions.push({ [mappedKey]: { $ne: numVal } });
+          if (isBoolean)
+            targetConditions.push({ [mappedKey]: { $ne: boolVal } });
+        } else if (operator === "startsWith") {
+          targetConditions.push({
+            [mappedKey]: { $regex: new RegExp(`^${escapedVal}`, "i") },
+          });
+        } else {
+          const containsOr = [
+            { [mappedKey]: { $regex: escapedVal, $options: "i" } },
+          ];
+          if (isNumeric) containsOr.push({ [mappedKey]: numVal });
+
+          targetConditions.push(
+            containsOr.length > 1 ? { $or: containsOr } : containsOr[0],
+          );
+        }
+      }
+    }
+  };
 
   const query = { isDeleted: { $ne: true } };
   const andConditions = [];
@@ -3921,7 +4078,6 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
       });
     }
 
-    // 🟢 FIXED OVERDUE FILTER (Check status OR exact time past due date)
     if (stat === "overdue") {
       andConditions.push({
         $or: [
@@ -3977,6 +4133,8 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
     if (assignedBy && mongoose.Types.ObjectId.isValid(assignedBy)) {
       andConditions.push({ assignedBy });
     }
+
+    await applyColumnFilters(andConditions, false);
 
     if (andConditions.length > 0) {
       query.$and = andConditions;
@@ -4059,7 +4217,6 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
       fmsAndConditions.push({ status });
     }
 
-    // 🟢 FIXED FMS OVERDUE FILTER
     if (stat === "overdue") {
       fmsAndConditions.push({
         $or: [
@@ -4090,6 +4247,8 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
       if (taskCategory === "completed")
         fmsAndConditions.push({ status: "Completed" });
     }
+
+    await applyColumnFilters(fmsAndConditions, true);
 
     if (fmsAndConditions.length > 0) {
       fmsQuery.$and = fmsAndConditions;
@@ -4152,9 +4311,20 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
       ? tasksResult.map((task) => normalizeTask(task))
       : [];
 
-  const merged = [...mappedTasks, ...mappedFmsTasks].sort(
-    (a, b) => new Date(b.createdAt) - new Date(a.createdAt),
-  );
+  const dir = sortOrder === "asc" ? 1 : -1;
+  const merged = [...mappedTasks, ...mappedFmsTasks].sort((a, b) => {
+    if (!sortBy) {
+      return new Date(b.createdAt) - new Date(a.createdAt);
+    }
+    if (sortBy === "startDate" || sortBy === "dueDate") {
+      const da = a[sortBy] ? new Date(a[sortBy]).getTime() : 0;
+      const db = b[sortBy] ? new Date(b[sortBy]).getTime() : 0;
+      return (da - db) * dir;
+    }
+    const va = String(a[sortBy] ?? "").toLowerCase();
+    const vb = String(b[sortBy] ?? "").toLowerCase();
+    return va.localeCompare(vb) * dir;
+  });
 
   const totalTasks = tasksTotal + fmsTotal;
   const paginatedTasks = isAllLimit
