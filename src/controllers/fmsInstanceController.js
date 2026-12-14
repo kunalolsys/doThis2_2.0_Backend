@@ -1197,7 +1197,12 @@ export const getFmsInstances = handleAsync(async (req, res) => {
 
 //**GET FMS COUNTS FOR DASHBOARD */
 export const getFmsInstancesCount = handleAsync(async (req, res) => {
-  const userId = req.user?._id || req.query.userId || req.body?.userId;
+  const rawUserId = req.user?._id || req.query.userId || req.body?.userId;
+  const userId =
+    rawUserId && mongoose.Types.ObjectId.isValid(rawUserId)
+      ? new mongoose.Types.ObjectId(String(rawUserId))
+      : null;
+
   const rawRole = req.user?.role?.name || req.query.role || req.body?.role || "";
   const normalizedRole = rawRole.toLowerCase().replace(/\s+/g, "");
 
@@ -1209,9 +1214,8 @@ export const getFmsInstancesCount = handleAsync(async (req, res) => {
     normalizedRole === "owner" ||
     normalizedRole === "pc";
 
-  const matchStage = {
-    triggerType: { $ne: "FORM_SUBMISSION" },
-  };
+  // Removed triggerType: { $ne: "FORM_SUBMISSION" } because your instances have triggerType: "FORM_SUBMISSION"
+  const matchStage = {};
 
   if (!isFullAccess && userId) {
     if (normalizedRole === "sr.manager" || normalizedRole === "srmanager") {
@@ -1225,6 +1229,8 @@ export const getFmsInstancesCount = handleAsync(async (req, res) => {
 
       matchStage.$or = [
         { createdBy: { $in: allIds } },
+        { srManager: { $in: allIds } },
+        { manager: { $in: allIds } },
         { "steps.assignedTo": { $in: allIds } },
       ];
     } else if (normalizedRole === "manager") {
@@ -1235,11 +1241,14 @@ export const getFmsInstancesCount = handleAsync(async (req, res) => {
 
       matchStage.$or = [
         { createdBy: { $in: allIds } },
+        { manager: { $in: allIds } },
         { "steps.assignedTo": { $in: allIds } },
       ];
     } else {
       matchStage.$or = [
         { createdBy: userId },
+        { manager: userId },
+        { srManager: userId },
         { "steps.assignedTo": userId },
       ];
     }
@@ -1247,7 +1256,6 @@ export const getFmsInstancesCount = handleAsync(async (req, res) => {
 
   const result = await FmsInstance.aggregate([
     { $match: matchStage },
-
     {
       $group: {
         _id: "$status",
@@ -1266,18 +1274,15 @@ export const getFmsInstancesCount = handleAsync(async (req, res) => {
   };
 
   result.forEach((item) => {
-    const status = item._id;
+    const status = String(item._id || "").toLowerCase();
 
-    if (status === "Upcoming") counts.upcoming += item.count;
-
-    if (["Ongoing", "InProcess"].includes(status)) counts.ongoing += item.count;
-
-    if (["Completed", "Cancelled"].includes(status))
+    if (status === "upcoming") counts.upcoming += item.count;
+    if (["ongoing", "inprocess", "in_process"].includes(status))
+      counts.ongoing += item.count;
+    if (["completed", "cancelled"].includes(status))
       counts.completed += item.count;
-
-    if (status === "Onhold") counts.onhold += item.count;
-
-    if (status === "Stopped") counts.stopped += item.count;
+    if (["onhold", "on_hold"].includes(status)) counts.onhold += item.count;
+    if (status === "stopped") counts.stopped += item.count;
 
     counts.total += item.count;
   });
