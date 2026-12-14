@@ -3807,6 +3807,7 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
   const {
     userId,
     role: rawRole,
+    isSuper: bodyIsSuper = false,
     departmentId,
     page = 1,
     limit = 10,
@@ -3824,6 +3825,15 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
   } = req.body;
 
   const role = rawRole ? rawRole.toLowerCase().replace(/\s+/g, "") : "";
+  const isSuper =
+    Boolean(bodyIsSuper) ||
+    rawRole === "Super" ||
+    role === "super" ||
+    role === "superadmin";
+  const isAdminRole = rawRole === "Admin" || role === "admin";
+  const isFullAccess =
+    isSuper || isAdminRole || role === "owner" || role === "pc";
+
   const isAllLimit = String(limit).toLowerCase() === "all";
   const pageNum = Number(page) || 1;
   const limitNum = isAllLimit ? 0 : Number(limit) || 10;
@@ -3839,6 +3849,7 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
   }).lean();
 
   const isModuleEnabled = (key) => {
+    if (isSuper) return true;
     const mod = moduleSettings.find((m) => m.moduleKey === key);
     return mod ? mod.isEnabled : true;
   };
@@ -4001,7 +4012,7 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
   const andConditions = [];
 
   if (shouldFetchDoThis) {
-    if (role === "admin" || role === "owner" || role === "pc") {
+    if (isFullAccess) {
       if (selectedDoer && selectedDoer !== "all") {
         andConditions.push({ assignedTo: selectedDoer });
       }
@@ -4102,6 +4113,10 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
       andConditions.push({ status: "Completed" });
     }
 
+    if (stat === "pending") {
+      andConditions.push({ status: "Pending" });
+    }
+
     if (!stat) {
       if (taskCategory === "today_backlog") {
         andConditions.push({
@@ -4159,7 +4174,8 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
       const instanceIds = matchingInstances.map((i) => i._id);
       fmsAndConditions.push({ fmsInstanceId: { $in: instanceIds } });
     }
-    if (role === "admin" || role === "owner" || role === "pc") {
+
+    if (isFullAccess) {
       if (selectedDoer && selectedDoer !== "all") {
         fmsAndConditions.push({ assignedTo: selectedDoer });
       }
@@ -4233,6 +4249,14 @@ export const getRoleBasedTasks = handleAsync(async (req, res) => {
       fmsAndConditions.push({
         plannedDueDate: { $gte: todayStart, $lte: todayEnd },
       });
+    }
+
+    if (stat === "completed") {
+      fmsAndConditions.push({ status: "Completed" });
+    }
+
+    if (stat === "pending") {
+      fmsAndConditions.push({ status: "Pending" });
     }
 
     if (!stat) {
@@ -4364,34 +4388,46 @@ export const getAllTasks = handleAsync(async (req, res, next) => {
     type, // "DelegationTask" ya "RecurringTask"
     frequency,
   } = req.query;
+
   const isAllLimit = String(limit).toLowerCase() === "all";
   const numericPage = parseInt(page, 10) || 1;
   const numericLimit = isAllLimit ? 0 : parseInt(limit, 10) || 10;
   const skip = isAllLimit ? 0 : (numericPage - 1) * numericLimit;
-  // const skip = (parseInt(page) - 1) * parseInt(limit);
+
   let tasks = [];
   let total = 0;
 
   const filterQuery = { isDeleted: { $ne: true } };
   const today = startOfDay(new Date());
-  const loggedInUserId = req.cookies.userId || req.user?._id;
+  const loggedInUserId = req.cookies?.userId || req.user?._id;
 
-  const loggedInUser = await User.findById(loggedInUserId).populate(
-    "role",
-    "name",
-  );
+  const loggedInUser = loggedInUserId
+    ? await User.findById(loggedInUserId).populate("role", "name").lean()
+    : null;
 
-  const roleName = loggedInUser?.role?.name?.toLowerCase();
-  const isSuperUser = roleName === "admin" || roleName === "owner";
+  const rawRole = loggedInUser?.role?.name || req.user?.role?.name || "";
+  const normalizedRole = rawRole.trim().toLowerCase().replace(/\s+/g, "");
 
-  if (!isSuperUser) {
+  const isSuper =
+    rawRole === "Super" ||
+    normalizedRole === "super" ||
+    normalizedRole === "superadmin";
+  const isAdminRole = rawRole === "Admin" || normalizedRole === "admin";
+  const isFullAccess =
+    isSuper ||
+    isAdminRole ||
+    normalizedRole === "owner" ||
+    normalizedRole === "pc";
+
+  if (!isFullAccess && loggedInUserId) {
     filterQuery.createdBy = loggedInUserId;
   }
+
   if (frequency) {
     filterQuery.frequency = frequency;
   }
 
-  // --- TAB KE HISAB SE ALAG PAGINATION AUR FILTER (FIX) ---
+  // --- TAB KE HISAB SE ALAG PAGINATION AUR FILTER ---
   if (type) {
     if (type === "DelegationTask") {
       filterQuery.taskType = "DelegationTask";
@@ -4483,7 +4519,6 @@ export const getAllTasks = handleAsync(async (req, res, next) => {
   }
 
   if (status && status !== "all") {
-    // Case-insensitive regex match (taaki 'pending' aur 'Pending' dono match ho sake)
     filterQuery.status = { $regex: new RegExp(`^${status}$`, "i") };
   }
 
@@ -4497,7 +4532,6 @@ export const getAllTasks = handleAsync(async (req, res, next) => {
     finalQuery = { $and: [filterQuery, searchQuery] };
   }
 
-  // Count aur query execution
   // Count and query execution
   total = await Task.countDocuments(finalQuery);
 
