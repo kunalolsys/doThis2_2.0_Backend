@@ -37,7 +37,19 @@ const calculateInstanceStatus = (startDate) => {
 
   return "Ongoing";
 };
+export const syncTriggeredFmsFlag = async (templateId) => {
+  if (!templateId) return;
 
+  const exists = await FmsTask.exists({
+    decisionYesAction: "trigger_fms",
+    triggerFmsTemplate: templateId,
+    triggerFormSource: "parent_form",
+  });
+
+  await FmsTemplate.findByIdAndUpdate(templateId, {
+    isTriggeredFms: Boolean(exists),
+  });
+};
 //**TO LAUNCH FMS (MANUAL / DIRECT LAUNCH) */
 export const launchFmsInstance = handleAsync(async (req, res, next) => {
   const { templateId } = req.params;

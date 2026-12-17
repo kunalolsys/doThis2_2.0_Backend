@@ -55,7 +55,11 @@ const FmsTemplateSchema = new mongoose.Schema(
         ref: "FmsTask",
       },
     ], // Bidirectional ref to tasks
-
+    isTriggeredFms: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
     isDeleted: { type: Boolean, default: false },
     deletedAt: { type: Date, default: null },
     deletedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },

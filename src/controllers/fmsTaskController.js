@@ -5,6 +5,7 @@ import Department from "../models/Department.js";
 import { handleAsync } from "../utils/handleAsync.js";
 import AppError from "../utils/AppError.js";
 import { createLog } from "./logController.js";
+import { syncTriggeredFmsFlag } from "./fmsInstanceController.js";
 
 //**CREATE FMS TASK */
 export const createFmsTasks = handleAsync(async (req, res, next) => {
@@ -16,6 +17,7 @@ export const createFmsTasks = handleAsync(async (req, res, next) => {
   const created = [];
   const errors = [];
   const createdTasksIds = [];
+  const triggeredTemplateIds = new Set(); // ✅ Loop ke bahar move kiya
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
@@ -31,7 +33,6 @@ export const createFmsTasks = handleAsync(async (req, res, next) => {
         row.decisionStep === "yes" ||
         row.decisionStep === "true";
 
-      // 🟢 Normalization for Linked With Form Boolean
       const linkedWithForm =
         row.linkedWithForm === true ||
         row.linkedWithForm === "yes" ||
@@ -47,7 +48,7 @@ export const createFmsTasks = handleAsync(async (req, res, next) => {
           !row.frequency || row.frequency.toLowerCase() === "none"
             ? "None"
             : row.frequency,
-        linkedWithForm, // 🟢 LINKED WITH FORM HANDLED
+        linkedWithForm,
         xValue: parseFloat(row.xValue || 0),
         isDependent: row.isDependent || false,
         dependentOn: row.dependentOn || null,
@@ -60,6 +61,11 @@ export const createFmsTasks = handleAsync(async (req, res, next) => {
         triggerFmsTemplate:
           isDecisionStep && row.decisionYesAction === "trigger_fms"
             ? row.triggerFmsTemplate || null
+            : null,
+        // ✅ ADDED: triggerFormSource save karna zaroori hai
+        triggerFormSource:
+          isDecisionStep && row.decisionYesAction === "trigger_fms"
+            ? row.triggerFormSource || "parent_form"
             : null,
 
         taskEndDays: parseFloat(row.taskEndDays || 0),
@@ -92,10 +98,20 @@ export const createFmsTasks = handleAsync(async (req, res, next) => {
       ]);
 
       created.push(task);
+
+      if (task.decisionYesAction === "trigger_fms" && task.triggerFmsTemplate) {
+        triggeredTemplateIds.add(String(task.triggerFmsTemplate));
+      }
+
       console.log(`📋 Planning task ${task.taskId}: ${task.frequency}`);
     } catch (err) {
       errors.push({ row: i + 1, error: err.message });
     }
+  }
+
+  // ✅ Loop ke baad ek hi baar sync karein
+  for (const tplId of triggeredTemplateIds) {
+    await syncTriggeredFmsFlag(tplId);
   }
 
   if (createdTasksIds.length > 0) {
@@ -140,9 +156,15 @@ export const getFmsTasksByTemplate = handleAsync(async (req, res) => {
     pagination: { total, page: parseInt(page), limit: parseInt(limit) },
   });
 });
-
 //**UPDATE FMS TASK */
 export const updateFmsTask = handleAsync(async (req, res, next) => {
+  const existingTask = await FmsTask.findOne({
+    fmsTemplateId: req.params.id,
+    taskId: req.params.taskId,
+  })
+    .select("triggerFmsTemplate decisionYesAction triggerFormSource")
+    .lean();
+
   const updateData = { ...req.body };
 
   if (updateData.linkedWithForm !== undefined) {
@@ -152,15 +174,47 @@ export const updateFmsTask = handleAsync(async (req, res, next) => {
       updateData.linkedWithForm === "true";
   }
 
+  // ✅ Normalize decision & triggerFormSource fields
+  if (
+    updateData.decisionStep === false ||
+    updateData.decisionYesAction !== "trigger_fms"
+  ) {
+    updateData.triggerFmsTemplate = null;
+    updateData.triggerFormSource = null;
+  } else if (updateData.decisionYesAction === "trigger_fms") {
+    updateData.triggerFormSource =
+      updateData.triggerFormSource ||
+      existingTask?.triggerFormSource ||
+      "parent_form";
+  }
+
   const task = await FmsTask.findOneAndUpdate(
     { fmsTemplateId: req.params.id, taskId: req.params.taskId },
     updateData,
     { new: true },
   ).populate("fmsTemplateId");
 
+  if (!task) {
+    return next(
+      new AppError(`FMS Task ${req.params.taskId} not found in template`, 404),
+    );
+  }
+
+  const templateIdsToSync = new Set(
+    [
+      existingTask?.triggerFmsTemplate,
+      task.decisionYesAction === "trigger_fms" ? task.triggerFmsTemplate : null,
+    ]
+      .filter(Boolean)
+      .map(String),
+  );
+
+  for (const tplId of templateIdsToSync) {
+    await syncTriggeredFmsFlag(tplId);
+  }
+
   res.json({ success: true, data: task });
 });
-
 export const deleteFmsTask = handleAsync(async (req, res, next) => {
   const { id: templateId, taskId } = req.params;
 
@@ -191,11 +245,17 @@ export const deleteFmsTask = handleAsync(async (req, res, next) => {
     );
   }
 
+  const linkedTriggerTemplateId = task.triggerFmsTemplate;
+
   await FmsTemplate.findByIdAndUpdate(templateId, {
     $pull: { tasks: task._id },
   });
 
   await task.deleteOne();
+
+  if (linkedTriggerTemplateId) {
+    await syncTriggeredFmsFlag(linkedTriggerTemplateId);
+  }
 
   await createLog({
     action: "DELETE_FMS_TASK",

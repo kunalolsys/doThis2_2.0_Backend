@@ -138,6 +138,11 @@ const FmsTaskSchema = new mongoose.Schema(
       ref: "FmsTemplate",
       default: null,
     },
+    triggerFormSource: {
+      type: String,
+      enum: ["parent_form", "open_form", null],
+      default: null,
+    },
   },
   { timestamps: true },
 );

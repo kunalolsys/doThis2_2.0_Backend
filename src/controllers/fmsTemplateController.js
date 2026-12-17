@@ -394,7 +394,7 @@ export const getTemplatesForDropdown = handleAsync(async (req, res) => {
   // =========================
   const templates = await FmsTemplate.find(filter)
     .select(
-      "_id templateName fmsId description fmsDuration endDate isLaunched isDraft status",
+      "_id templateName fmsId description fmsDuration endDate isLaunched isDraft status isTriggeredFms",
     )
     .populate("manager", "name email")
     .populate("srManager", "name email")

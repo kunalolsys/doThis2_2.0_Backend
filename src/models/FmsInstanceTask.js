@@ -57,7 +57,7 @@ const FmsInstanceTaskSchema = new mongoose.Schema(
         "Onhold",
         "Stopped",
         "Not Done",
-        "Terminated"
+        "Terminated",
       ],
       default: "Upcoming",
       index: true,
@@ -164,6 +164,11 @@ const FmsInstanceTaskSchema = new mongoose.Schema(
     triggerFmsTemplate: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "FmsTemplate",
+      default: null,
+    },
+    triggerFormSource: {
+      type: String,
+      enum: ["parent_form", "open_form", null],
       default: null,
     },
     // Filled at runtime
