@@ -295,7 +295,6 @@ export const submitDecision = handleAsync(async (req, res, next) => {
   // ANSWER = "YES" + TERMINATE → stop the entire FMS instance
   // ══════════════════════════════════════════════════════════════════
   if (task.decisionYesAction === "terminate") {
-    // 1. Current decision task ko complete + terminated update karein
     task.decisionAnswer = "yes";
     task.decisionRemark = remark;
     task.status = "Completed";
@@ -304,7 +303,6 @@ export const submitDecision = handleAsync(async (req, res, next) => {
     task.completedBy = actorUserId;
     await task.save();
 
-    // 2. Terminate the parent instance
     const instance = await FmsInstance.findById(task.fmsInstanceId);
     if (!instance) return next(new AppError("FMS instance not found", 404));
 
@@ -315,7 +313,6 @@ export const submitDecision = handleAsync(async (req, res, next) => {
     instance.stoppedReason = remark;
     await instance.save();
 
-    // 3. Stop only remaining active/pending tasks (preserve Completed/Not Done & current task)
     const updateResult = await FmsInstanceTask.updateMany(
       {
         fmsInstanceId: task.fmsInstanceId,
@@ -346,7 +343,7 @@ export const submitDecision = handleAsync(async (req, res, next) => {
   }
 
   // ══════════════════════════════════════════════════════════════════
-  // ANSWER = "YES" + TRIGGER_FMS → launch triggered FMS
+  // ANSWER = "YES" + TRIGGER_FMS
   // Source decided by task.triggerFormSource: "open_form" | "parent_form"
   // ══════════════════════════════════════════════════════════════════
   if (task.decisionYesAction === "trigger_fms") {
@@ -363,22 +360,21 @@ export const submitDecision = handleAsync(async (req, res, next) => {
       return next(new AppError("Trigger FMS template not found", 404));
     }
 
-    const formSource = task.triggerFormSource || "parent_form";
+    // Fallback to template task's triggerFormSource if instance task has null
+    let formSource = task.triggerFormSource;
+    if (!formSource && task.fmsTaskId) {
+      const tmplDef = await FmsTask.findById(task.fmsTaskId)
+        .select("triggerFormSource")
+        .lean();
+      formSource = tmplDef?.triggerFormSource || "parent_form";
+    }
+    formSource = formSource || "parent_form";
 
-    const toPlainObj = (val) => {
-      if (!val) return {};
-      if (val instanceof Map) return Object.fromEntries(val);
-      return typeof val === "object" ? { ...val } : {};
-    };
-
-    let inheritedFormValues = {};
-    let resolvedFormId = task.formId || null;
-    let resolvedSubmissionId = null;
-    let linkedForm = null;
-
+    // ── OPEN FORM SOURCE ───────────────────────────────────────────
+    // Open Form submission API already creates FmsInstance & tasks.
+    // Do NOT create a duplicate instance or task here.
     if (formSource === "open_form") {
-      // ── OPEN FORM SOURCE: Validate linked published OpenForm & its submission ──
-      linkedForm = await OpenForm.findOne({
+      const linkedForm = await OpenForm.findOne({
         linkedTemplate: template._id,
         status: "published",
         isActive: true,
@@ -414,43 +410,75 @@ export const submitDecision = handleAsync(async (req, res, next) => {
         );
       }
 
-      resolvedFormId = linkedForm._id;
-      resolvedSubmissionId = submission._id;
-      inheritedFormValues = toPlainObj(submission.data);
+      const existingInstance = await FmsInstance.findOne({
+        submissionId: submission._id,
+        fmsTemplateId: template._id,
+      });
+
+      task.triggerFormSource = "open_form";
       task.decisionSubmissionId = submission._id;
-    } else {
-      // ── PARENT FORM SOURCE: Inherit values from parent task / submission ──
-      inheritedFormValues = {
-        ...toPlainObj(task.submissionData),
-        ...toPlainObj(task.formData),
-      };
+      task.triggeredInstanceId = existingInstance?._id || null;
+      task.decisionAnswer = "yes";
+      task.decisionRemark = remark;
+      task.status = "Completed";
+      task.completedAt = new Date();
+      task.completedBy = actorUserId;
+      await task.save();
 
-      resolvedSubmissionId =
-        submissionId && mongoose.Types.ObjectId.isValid(submissionId)
-          ? submissionId
-          : task.submissionId || null;
-
-      if (resolvedSubmissionId && typeof FormSubmission !== "undefined") {
-        const refSubmission =
-          await FormSubmission.findById(resolvedSubmissionId).lean();
-        if (refSubmission?.data && typeof refSubmission.data === "object") {
-          inheritedFormValues = {
-            ...inheritedFormValues,
-            ...toPlainObj(refSubmission.data),
-          };
-        }
-        task.decisionSubmissionId = refSubmission?._id || resolvedSubmissionId;
-      }
+      return res.json({
+        success: true,
+        message: `Decision completed. Linked Open Form "${linkedForm.formName}" handles the triggered FMS.`,
+        data: {
+          action: "triggered_fms",
+          formSource: "open_form",
+          triggerFmsTemplateId: template._id,
+          templateName: template.templateName,
+          triggeredInstanceId: existingInstance?._id || null,
+          triggeredInstanceCode: existingInstance?.instanceId || null,
+          linkedFormSlug: linkedForm.slug || null,
+          linkedFormUrl: linkedForm.slug
+            ? `/open-form/${linkedForm.slug}`
+            : null,
+        },
+      });
     }
 
-    const appendedValues = {
-      ...inheritedFormValues,
+    // ── PARENT FORM SOURCE ─────────────────────────────────────────
+    const toPlainObj = (val) => {
+      if (!val) return {};
+      if (val instanceof Map) return Object.fromEntries(val);
+      return typeof val === "object" ? { ...val } : {};
     };
+
+    let inheritedFormValues = {
+      ...toPlainObj(task.submissionData),
+      ...toPlainObj(task.formData),
+    };
+
+    const resolvedFormId = task.formId || null;
+    const resolvedSubmissionId =
+      submissionId && mongoose.Types.ObjectId.isValid(submissionId)
+        ? submissionId
+        : task.submissionId || null;
+
+    if (resolvedSubmissionId && typeof FormSubmission !== "undefined") {
+      const refSubmission =
+        await FormSubmission.findById(resolvedSubmissionId).lean();
+      if (refSubmission?.data && typeof refSubmission.data === "object") {
+        inheritedFormValues = {
+          ...inheritedFormValues,
+          ...toPlainObj(refSubmission.data),
+        };
+      }
+      task.decisionSubmissionId = refSubmission?._id || resolvedSubmissionId;
+    }
+
+    const appendedValues = { ...inheritedFormValues };
 
     task.submissionData = appendedValues;
     task.markModified("submissionData");
 
-    // 1. Naya FmsInstance create karein
+    // 1. Create new FmsInstance
     const now = new Date();
     const instanceEndDate =
       template.fmsDuration === "Fixed Period" && template.endDate
@@ -474,7 +502,7 @@ export const submitDecision = handleAsync(async (req, res, next) => {
       runtimeContext: appendedValues,
     });
 
-    // 2. Non-recurring template tasks ke liye FmsInstanceTask records create karein
+    // 2. Create FmsInstanceTask records for non-recurring tasks
     const templateTasks = await FmsTask.find({
       fmsTemplateId: template._id,
     }).sort("taskId");
@@ -572,7 +600,7 @@ export const submitDecision = handleAsync(async (req, res, next) => {
       await childInstanceTask.save();
     }
 
-    // 3. Recurring tasks (Daily / Weekly / Monthly) turant generate karein
+    // 3. Immediately generate recurring tasks (Daily / Weekly / Monthly)
     if (hasRecurringTasks) {
       await generateRecurringFmsTasks(triggeredInstance._id);
       console.log(
@@ -582,7 +610,8 @@ export const submitDecision = handleAsync(async (req, res, next) => {
 
     await FmsTemplate.findByIdAndUpdate(template._id, { isLaunched: true });
 
-    // 4. Current decision task complete aur triggeredInstanceId link karein
+    // 4. Mark current decision task complete & link triggeredInstanceId
+    task.triggerFormSource = "parent_form";
     task.triggeredInstanceId = triggeredInstance._id;
     task.decisionAnswer = "yes";
     task.decisionRemark = remark;
@@ -596,7 +625,7 @@ export const submitDecision = handleAsync(async (req, res, next) => {
       message: `Decision processed and FMS "${template.templateName}" triggered successfully.`,
       data: {
         action: "triggered_fms",
-        formSource,
+        formSource: "parent_form",
         triggerFmsTemplateId: template._id,
         templateName: template.templateName,
         triggeredInstanceId: triggeredInstance._id,
@@ -606,10 +635,8 @@ export const submitDecision = handleAsync(async (req, res, next) => {
         parentSubmissionId:
           resolvedSubmissionId || task.decisionSubmissionId || null,
         appendedFormValues: appendedValues,
-        linkedFormSlug: linkedForm?.slug || null,
-        linkedFormUrl: linkedForm?.slug
-          ? `/open-form/${linkedForm.slug}`
-          : null,
+        linkedFormSlug: null,
+        linkedFormUrl: null,
       },
     });
   }

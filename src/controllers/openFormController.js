@@ -189,9 +189,15 @@ export const getOpenForm = handleAsync(async (req, res) => {
   const form = await OpenForm.findOne({
     slug,
     isActive: true,
-  }).populate("linkedTemplate");
+    isDeleted: false,
+  }).populate("linkedTemplate", "templateName");
 
-  res.json({
+  if (!form) {
+    res.status(404);
+    throw new Error("Form not found");
+  }
+
+  res.status(200).json({
     success: true,
     data: form,
   });
@@ -691,7 +697,9 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
       }
 
       if (csvFile) {
-        const isExcel = /\.(xlsx|xls)$/i.test(csvFile.originalname || csvFile.path);
+        const isExcel = /\.(xlsx|xls)$/i.test(
+          csvFile.originalname || csvFile.path,
+        );
         let parsedRecords = [];
         let dropdownValidation = { stores: [], brands: [] };
 
@@ -703,7 +711,7 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
           const mainSheetName = workbook.SheetNames[0];
           parsedRecords = XLSX.utils.sheet_to_json(
             workbook.Sheets[mainSheetName],
-            { defval: "" }
+            { defval: "" },
           );
 
           // 2. 'Data' sheet se Dropdown ki master list nikalna (Stores & Brands)
@@ -711,10 +719,14 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
           if (dataSheet) {
             const rawData = XLSX.utils.sheet_to_json(dataSheet, { header: 1 });
             dropdownValidation.stores = [
-              ...new Set(rawData.map((r) => String(r[0] || "").trim()).filter(Boolean)),
+              ...new Set(
+                rawData.map((r) => String(r[0] || "").trim()).filter(Boolean),
+              ),
             ];
             dropdownValidation.brands = [
-              ...new Set(rawData.map((r) => String(r[1] || "").trim()).filter(Boolean)),
+              ...new Set(
+                rawData.map((r) => String(r[1] || "").trim()).filter(Boolean),
+              ),
             ];
           }
         } else {
@@ -734,10 +746,7 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
 
         if (field.isRequired && parsedRecords.length === 0) {
           return next(
-            new AppError(
-              `File for "${field.label}" has no data rows.`,
-              400,
-            ),
+            new AppError(`File for "${field.label}" has no data rows.`, 400),
           );
         }
 
@@ -777,7 +786,10 @@ export const submitOpenForm = handleAsync(async (req, res, next) => {
         csvRows = parsedRecords.map((row) => {
           const filteredRow = {};
           for (const h of activeHeaders) {
-            filteredRow[h] = row[h] !== undefined && row[h] !== null ? String(row[h]).trim() : "";
+            filteredRow[h] =
+              row[h] !== undefined && row[h] !== null
+                ? String(row[h]).trim()
+                : "";
           }
           return filteredRow;
         });
