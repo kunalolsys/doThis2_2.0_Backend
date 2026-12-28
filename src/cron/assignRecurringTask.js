@@ -14,26 +14,27 @@ import { sendNotification } from "../services/telegram/services/taskTelegramServ
 import { taskAssignedTemplate } from "../services/templates/taskAssignedTemp.js";
 import sendEmail from "../services/emailService.js";
 
-// Helper: Check if today matches the frequency criteria
-const isTaskDueToday = (task) => {
-  // Always evaluate today in Asia/Kolkata timezone
-  const today = moment().tz("Asia/Kolkata").startOf("day");
+// Helper: Check if a given IST date matches the frequency criteria (ALL frequencies)
+const isTaskDueOnDate = (task, targetMoment) => {
+  const target = targetMoment.clone().tz("Asia/Kolkata").startOf("day");
   const start = moment(task.startDate).tz("Asia/Kolkata").startOf("day");
 
-  if (today.isBefore(start)) return false;
+  if (target.isBefore(start)) return false;
   if (
     task.endDate &&
-    today.isAfter(moment(task.endDate).tz("Asia/Kolkata").endOf("day"))
+    target.isAfter(moment(task.endDate).tz("Asia/Kolkata").endOf("day"))
   ) {
     return false;
   }
+
+  const monthDay = Math.min(start.date(), target.daysInMonth());
 
   switch (task.frequency) {
     case "Daily":
       return true;
 
     case "Weekly": {
-      const currentDayName = today.format("dddd").toLowerCase();
+      const currentDayName = target.format("dddd").toLowerCase();
       return (
         Array.isArray(task.weekDays) && task.weekDays.includes(currentDayName)
       );
@@ -58,35 +59,57 @@ const isTaskDueToday = (task) => {
       if (offset < 0 || offset > 6) return false;
 
       const secondDay = (startDay + offset) % 7;
-      const todayDay = today.day();
+      const targetDay = target.day();
 
-      return todayDay === startDay || todayDay === secondDay;
+      return targetDay === startDay || targetDay === secondDay;
     }
 
     case "Fortnightly": {
-      const daysDiff = today.diff(start, "days");
+      const daysDiff = target.diff(start, "days");
       return daysDiff % 14 === 0;
     }
 
     case "Monthly":
-      return today.date() === start.date();
+      return target.date() === monthDay;
 
     case "Quarterly": {
-      const qDiff = today.diff(start, "months");
-      return qDiff % 3 === 0 && today.date() === start.date();
+      const qDiff =
+        (target.year() - start.year()) * 12 + (target.month() - start.month());
+      return qDiff % 3 === 0 && target.date() === monthDay;
     }
 
     case "Half Yearly": {
-      const hDiff = today.diff(start, "months");
-      return hDiff % 6 === 0 && today.date() === start.date();
+      const hDiff =
+        (target.year() - start.year()) * 12 + (target.month() - start.month());
+      return hDiff % 6 === 0 && target.date() === monthDay;
     }
 
     case "Yearly":
-      return today.month() === start.month() && today.date() === start.date();
+      return target.month() === start.month() && target.date() === monthDay;
 
     default:
       return false;
   }
+};
+
+// Helper: Collect today's due date + any missed due dates from recent days (so Sunday/holiday tasks aren't lost)
+const getDueDatesToProcess = (task, nowIST) => {
+  const dueDates = [];
+
+  if (isTaskDueOnDate(task, nowIST)) {
+    dueDates.push(nowIST.clone().startOf("day"));
+  }
+
+  // Lookback window: Monthly/Quarterly/Half Yearly/Yearly ke liye 7 din ka catch-up
+  const lookbackDays = task.frequency === "Daily" ? 0 : 7;
+  for (let i = 1; i <= lookbackDays; i++) {
+    const candidate = nowIST.clone().subtract(i, "days").startOf("day");
+    if (isTaskDueOnDate(task, candidate)) {
+      dueDates.push(candidate);
+    }
+  }
+
+  return dueDates.reverse();
 };
 
 // Main Job - WORKSHIFT & DEPARTMENT AWARE
@@ -111,7 +134,8 @@ export const generateRecurringTasks = async (recurringTaskId = null) => {
       // 🔒 ISOLATION: Har task ke liye alag try...catch lagaya hai
       // taaki ek task ke fail hone se baaki ke tasks na ruken.
       try {
-        if (!isTaskDueToday(task)) continue;
+        const dueMoments = getDueDatesToProcess(task, nowIST);
+        if (dueMoments.length === 0) continue;
 
         if (!task.assignedTo) {
           console.log(`⚠️ Skipping ${task.TaskId}: No assignedTo user ID`);
@@ -131,27 +155,10 @@ export const generateRecurringTasks = async (recurringTaskId = null) => {
         }
 
         const workShift = assignedUser.assignShift;
-
-        // Generate unique instance key
-        const instanceKey = `${task._id}_${todayStr}`;
-
-        // Prevent duplicate
-        const alreadyExists = await DelegationTask.findOne({
-          instanceKey,
-        }).lean();
-        if (alreadyExists) {
-          console.log(
-            `⏭️ Skip duplicate/deleted instance: ${task.TaskId} [Key: ${instanceKey}]`,
-          );
-          continue;
-        }
-
-        const baseTodayDate = nowIST.clone().startOf("day").toDate();
-
-        // 🔥 TARGET DEPT ID RESOLUTION
         const taskDeptId = task.departmentOfAssignToUser || task.assignedTo;
 
-        // Pass department ID so department resolution works
+        // Aaj working day hai ya nahi (agar aaj holiday/non-working hai to skip nahi, next working day lo)
+        const baseTodayDate = nowIST.clone().startOf("day").toDate();
         let todayShiftStart = await nextWorkingShiftDate(
           baseTodayDate,
           workShift._id,
@@ -159,76 +166,28 @@ export const generateRecurringTasks = async (recurringTaskId = null) => {
           taskDeptId,
         );
 
-        // FORCE FIX: Align back to todayStr
-        const calculatedStartStr = moment(todayShiftStart)
-          .tz("Asia/Kolkata")
-          .format("YYYY-MM-DD");
-
-        if (calculatedStartStr !== todayStr) {
-          const timePart = moment(todayShiftStart)
-            .tz("Asia/Kolkata")
-            .format("HH:mm:ss");
-          todayShiftStart = moment
-            .tz(
-              `${todayStr} ${timePart}`,
-              "YYYY-MM-DD HH:mm:ss",
-              "Asia/Kolkata",
-            )
-            .toDate();
-        }
-
-        if (task.endDate) {
-          const endDate = moment(task.endDate)
-            .tz("Asia/Kolkata")
-            .endOf("day")
-            .toDate();
-          if (todayShiftStart > endDate) {
-            console.log(`⏭️ Skip ${task.TaskId}: shifted beyond endDate`);
-            continue;
-          }
-        }
-
-        // Pass department context and await isWorkingDay
-        const isTodayHoliday = await isHoliday(todayShiftStart, taskDeptId);
-        const isTodayWorking = await isWorkingDay(
-          todayShiftStart,
-          workShift,
-          taskDeptId,
-        );
-
-        if (isTodayHoliday || !isTodayWorking) {
-          console.log(
-            `⏭️ Skip ${task.TaskId}: Non-working day/holiday (${format(
-              todayShiftStart,
-              "dd-MM-yyyy",
-            )})`,
-          );
-          continue;
-        }
-
-        let shiftDueEnd;
-
-        if (task.taskEndDays) {
-          // Pass department context for department working schedule and holiday checks
-          shiftDueEnd = await addWorkingDays(
+        let guard = 0;
+        while (guard < 14) {
+          const checkHoliday = await isHoliday(todayShiftStart, taskDeptId);
+          const checkWorking = await isWorkingDay(
             todayShiftStart,
-            task.taskEndDays,
+            workShift,
+            taskDeptId,
+          );
+          if (!checkHoliday && checkWorking) break;
+
+          const nextBase = moment(todayShiftStart)
+            .tz("Asia/Kolkata")
+            .add(1, "day")
+            .startOf("day")
+            .toDate();
+          todayShiftStart = await nextWorkingShiftDate(
+            nextBase,
             workShift._id,
             {},
             taskDeptId,
           );
-        } else if (task.endDate) {
-          shiftDueEnd = new Date(todayShiftStart);
-          const recurringEnd = new Date(task.endDate);
-
-          shiftDueEnd.setHours(
-            recurringEnd.getHours(),
-            recurringEnd.getMinutes(),
-            recurringEnd.getSeconds(),
-            recurringEnd.getMilliseconds(),
-          );
-        } else {
-          shiftDueEnd = snapToShiftTime(todayShiftStart, workShift, false);
+          guard++;
         }
 
         const assignedByUser = await User.findById(task.assignedBy)
@@ -238,84 +197,137 @@ export const generateRecurringTasks = async (recurringTaskId = null) => {
           .select("name email")
           .lean();
 
-        // CREATE DELEGATION INSTANCE
-        const newDelegation = new DelegationTask({
-          title: task.title,
-          description: task.description,
-          assignedTo: task.assignedTo,
-          assignedBy: task.assignedBy,
-          departmentOfAssignToUser: task.departmentOfAssignToUser,
-          startDate: todayShiftStart,
-          dueDate: shiftDueEnd,
-          recurrenceTaskId: task._id,
-          recurringRefId: task.TaskId,
-          instanceKey: instanceKey,
-          frequency: task.frequency,
-          checklist:
-            task.checklist?.map((item) => ({ ...item, isCompleted: false })) ||
-            [],
-          status: "Pending",
-          isVisible: false,
-          attachmentFile: task.attachmentFile || [],
-          currentHolder: task.assignedTo,
-          distributionStatus: "Awaiting Distribution",
-          delegationFlowEnabled: true,
-          isDeleted: false,
-        });
+        for (const dueMoment of dueMoments) {
+          const dueDateStr = dueMoment.format("YYYY-MM-DD");
+          const instanceKey = `${task._id}_${dueDateStr}`;
 
-        await newDelegation.save();
-        createdCount++;
+          // Prevent duplicate
+          const alreadyExists = await DelegationTask.findOne({
+            instanceKey,
+          }).lean();
+          if (alreadyExists) {
+            console.log(
+              `⏭️ Skip duplicate/deleted instance: ${task.TaskId} [Key: ${instanceKey}]`,
+            );
+            continue;
+          }
 
-        // Non-blocking Async Notifications
-        try {
-          sendNotification({
-            type: "TASK_ASSIGNED",
-            task: newDelegation,
-            actor: assignedByUser,
-          }).catch((e) =>
-            console.error(
-              `Telegram Notif Error for ${newDelegation.TaskId}:`,
-              e.message,
-            ),
-          );
+          const effectiveStart = new Date(todayShiftStart);
 
-          if (assignedToUser?.email) {
-            const emailTemplate = taskAssignedTemplate({
-              userName: assignedToUser?.name,
-              taskId: newDelegation.TaskId,
-              title: newDelegation.title,
-              description: newDelegation.description,
-              dueDate: newDelegation.dueDate
-                ? new Date(newDelegation.dueDate).toLocaleString("en-IN", {
-                    timeZone: "Asia/Kolkata",
-                  })
-                : "N/A",
-              assignedBy: assignedByUser?.name,
-            });
+          if (task.endDate) {
+            const endDate = moment(task.endDate)
+              .tz("Asia/Kolkata")
+              .endOf("day")
+              .toDate();
+            if (effectiveStart > endDate) {
+              console.log(`⏭️ Skip ${task.TaskId}: shifted beyond endDate`);
+              continue;
+            }
+          }
 
-            sendEmail({
-              to: assignedToUser.email,
-              subject: emailTemplate.subject,
-              html: emailTemplate.html,
+          let shiftDueEnd;
+
+          if (task.taskEndDays) {
+            shiftDueEnd = await addWorkingDays(
+              effectiveStart,
+              task.taskEndDays,
+              workShift._id,
+              {},
+              taskDeptId,
+            );
+          } else if (task.endDate) {
+            shiftDueEnd = new Date(effectiveStart);
+            const recurringEnd = new Date(task.endDate);
+
+            shiftDueEnd.setHours(
+              recurringEnd.getHours(),
+              recurringEnd.getMinutes(),
+              recurringEnd.getSeconds(),
+              recurringEnd.getMilliseconds(),
+            );
+          } else {
+            shiftDueEnd = snapToShiftTime(effectiveStart, workShift, false);
+          }
+
+          const newDelegation = new DelegationTask({
+            title: task.title,
+            description: task.description,
+            assignedTo: task.assignedTo,
+            assignedBy: task.assignedBy,
+            departmentOfAssignToUser: task.departmentOfAssignToUser,
+            startDate: effectiveStart,
+            dueDate: shiftDueEnd,
+            recurrenceTaskId: task._id,
+            recurringRefId: task.TaskId,
+            instanceKey: instanceKey,
+            frequency: task.frequency,
+            checklist:
+              task.checklist?.map((item) => ({
+                ...item,
+                isCompleted: false,
+              })) || [],
+            status: "Pending",
+            isVisible: false,
+            attachmentFile: task.attachmentFile || [],
+            currentHolder: task.assignedTo,
+            distributionStatus: "Awaiting Distribution",
+            delegationFlowEnabled: true,
+            isDeleted: false,
+          });
+
+          await newDelegation.save();
+          createdCount++;
+
+          // Non-blocking Async Notifications
+          try {
+            sendNotification({
+              type: "TASK_ASSIGNED",
+              task: newDelegation,
+              actor: assignedByUser,
             }).catch((e) =>
               console.error(
-                `Email Error for ${newDelegation.TaskId}:`,
+                `Telegram Notif Error for ${newDelegation.TaskId}:`,
                 e.message,
               ),
             );
-          }
-        } catch (notifErr) {
-          console.error("Notification trigger error:", notifErr);
-        }
 
-        console.log(
-          `✅ Generated ${newDelegation.TaskId} (${task.frequency}) → ${format(
-            todayShiftStart,
-            "yyyy-MM-dd HH:mm",
-          )} to ${format(shiftDueEnd, "yyyy-MM-dd HH:mm")}`,
-        );
+            if (assignedToUser?.email) {
+              const emailTemplate = taskAssignedTemplate({
+                userName: assignedToUser?.name,
+                taskId: newDelegation.TaskId,
+                title: newDelegation.title,
+                description: newDelegation.description,
+                dueDate: newDelegation.dueDate
+                  ? new Date(newDelegation.dueDate).toLocaleString("en-IN", {
+                      timeZone: "Asia/Kolkata",
+                    })
+                  : "N/A",
+                assignedBy: assignedByUser?.name,
+              });
+
+              sendEmail({
+                to: assignedToUser.email,
+                subject: emailTemplate.subject,
+                html: emailTemplate.html,
+              }).catch((e) =>
+                console.error(
+                  `Email Error for ${newDelegation.TaskId}:`,
+                  e.message,
+                ),
+              );
+            }
+          } catch (notifErr) {
+            console.error("Notification trigger error:", notifErr);
+          }
+
+          console.log(
+            `✅ Generated ${newDelegation.TaskId} (${task.frequency}, due=${dueDateStr}, run=${todayStr}) → ${format(
+              effectiveStart,
+              "yyyy-MM-dd HH:mm",
+            )} to ${format(shiftDueEnd, "yyyy-MM-dd HH:mm")}`,
+          );
+        }
       } catch (singleTaskError) {
-        // Kisi single task me error aane par agla task process hoga
         console.error(
           `❌ Error processing task ${task?.TaskId || task?._id}:`,
           singleTaskError,

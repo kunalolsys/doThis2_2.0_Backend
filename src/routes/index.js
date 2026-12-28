@@ -22,7 +22,11 @@ import openFormImportRoutes from "./openFormImportRoutes.js";
 import taskExtensionRoutes from "./taskExtensionRoutes.js";
 
 import { moduleGate } from "../middleware/moduleGate.js";
-
+import {
+  getMissingRecurringTasks,
+  downloadMissingRecurringTasksLog,
+  exportMissingRecurringTasksExcel,
+} from "../controllers/test.js";
 const router = express.Router();
 
 router.use("/setup", moduleGate, setupRoutes);
@@ -64,5 +68,7 @@ router.use("/task-buckets-req", taskBucketsReqRoutes);
 router.use("/fms-decision", decisionRoutes);
 router.use("/open-forms", openFormImportRoutes);
 // router.use("/task-extension", taskExtensionRoutes);
-
+router.get("/tasks/recurring/missing", getMissingRecurringTasks);
+router.get("/tasks/recurring/missing/log", downloadMissingRecurringTasksLog);
+router.get("/tasks/recurring/missing/export", exportMissingRecurringTasksExcel);
 export default router;
