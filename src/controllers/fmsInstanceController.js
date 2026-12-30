@@ -737,27 +737,33 @@ export const completeInstanceTask = handleAsync(async (req, res, next) => {
 
   await task.save();
 
-  // ⚡ FAST RESPONSE: User ko immediate Response bhej do!
+  // Immediate response
   res.json({
     success: true,
     message: `Task ${task.taskId} completed successfully. Processing dependent tasks...`,
   });
 
-  // 🚀 BACKGROUND TASK: Ab Heavy calculations background me hongi (User wait nahi karega)
+  // Background processing
   setImmediate(async () => {
+    // A. Progress update (alag try/catch taaki error aane par child tasks na rukein)
     try {
-      await updateInstanceProgress();
+      await updateInstanceProgress(instanceId);
+    } catch (progErr) {
+      console.error("❌ updateInstanceProgress failed:", progErr);
+    }
 
-      const [children, assignedParentUser] = await Promise.all([
-        FmsInstanceTask.find({
-          fmsInstanceId: instanceId,
-          startTimeSetting: "actual-to-planned",
-          dependentOn: task.taskId,
-        }),
-        User.findById(task.assignedTo).populate("assignShift").lean(),
-      ]);
+    // B. Dependent child tasks ki dates calculate karein
+    try {
+      const children = await FmsInstanceTask.find({
+        fmsInstanceId: instanceId,
+        startTimeSetting: "actual-to-planned",
+        dependentOn: task.taskId,
+      });
 
-      if (!children.length || !assignedParentUser) return;
+      if (!children.length) {
+        console.warn(`⚠️ No dependent children found for ${task.taskId}`);
+        return;
+      }
 
       const childUserIds = [
         ...new Set(children.map((c) => c.assignedTo).filter(Boolean)),
@@ -774,7 +780,12 @@ export const completeInstanceTask = handleAsync(async (req, res, next) => {
           const workShiftUser = userMap.get(child.assignedTo?.toString());
           const shift = workShiftUser?.assignShift;
 
-          if (!shift) continue;
+          if (!shift) {
+            console.warn(
+              `⚠️ assignShift missing for child ${child.taskId} (user: ${child.assignedTo})`,
+            );
+            continue;
+          }
 
           const taskDeptContext =
             child.departmentOfAssignToUser ||
@@ -791,7 +802,7 @@ export const completeInstanceTask = handleAsync(async (req, res, next) => {
           const shiftEnd = snapToShiftTime(startDate, shift, false);
 
           if (!isTodayWorking || isTodayHoli || startDate >= shiftEnd) {
-            let nextDay = new Date(startDate);
+            const nextDay = new Date(startDate);
             if (startDate >= shiftEnd) {
               nextDay.setDate(nextDay.getDate() + 1);
             }
@@ -829,6 +840,7 @@ export const completeInstanceTask = handleAsync(async (req, res, next) => {
                   plannedDueDate: dueDate,
                   actualStartDate: startDate,
                   waitingForParent: false,
+                  isVisible: true,
                   status: newStatus,
                 },
               },
